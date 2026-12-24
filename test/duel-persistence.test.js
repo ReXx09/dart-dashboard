@@ -59,6 +59,31 @@ test('Duell speichert Out-Regel und aktuelle Statistikversion', async () => {
   });
 });
 
+test('Historische erste Legs zählen gespeicherte Aufnahmen, neue Leg-Zähler nicht doppelt', async () => {
+  await withStore(async store => {
+    const start = Date.now() - 60000;
+    const players = [{ slot: 1, name: 'Alice' }];
+    const legacy = await store.createDuel({ mode: '501', matchType: 'single', players, startedAt: start });
+    await store.recordDuelLeg({
+      duelId: legacy.id, mode: '501', winnerSlot: 1, startedAt: start + 3000, endedAt: start + 3000, players
+    });
+    for (const [score, ts] of [[160, start + 1000], [120, start + 2000], [160, start - 1000]]) {
+      await store.addHighscore({ player: 'Alice', playerSlot: 1, duelId: legacy.id, kind: score === 160 ? '160er' : '100+', score, ts });
+    }
+
+    const exact = await store.createDuel({ mode: '501', matchType: 'single', players, startedAt: start + 4000 });
+    await store.recordDuelLeg({
+      duelId: exact.id, mode: '501', winnerSlot: 1, startedAt: start + 7000, endedAt: start + 7000,
+      players: [{ ...players[0], count120plus: 1, count160plus: 1 }]
+    });
+    await store.addHighscore({ player: 'Alice', playerSlot: 1, duelId: exact.id, kind: '160er', score: 160, ts: start + 5000 });
+
+    const rows = await store.getLegacyScoreThresholdCounts();
+    assert.deepEqual(rows.map(row => [Number(row.duel_id), Number(row.player_slot), Number(row.count_120plus), Number(row.count_160plus)]),
+      [[legacy.id, 1, 2, 1]]);
+  });
+});
+
 test('Statistikabruf ist nicht auf 100 Begegnungen begrenzt', async () => {
   await withStore(async store => {
     for (let index = 0; index < 101; index += 1) {

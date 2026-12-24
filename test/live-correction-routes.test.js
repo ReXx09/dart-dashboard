@@ -59,7 +59,9 @@ test('Wurfkorrektur über die Routen lässt Spielerwechsel, Countdown und Leg un
     const throwDart = (playerIndex, points) => call('POST', '/api/live/throw', { playerIndex, points });
 
     // 1) Korrektur während des Wechsel-Countdowns: Countdown läuft weiter, Korrektur geht nicht verloren.
-    assert.equal((await call('POST', '/api/live/start', { mode: '501', checkoutRule: 'double', playerSlots: [1, 2] })).status, 200);
+    const started = await call('POST', '/api/live/start', { mode: '501', checkoutRule: 'double', playerSlots: [1, 2] });
+    assert.equal(started.status, 200);
+    assert.ok(started.body.game.startedAt > 0);
     await throwDart(0, 20);
     await throwDart(0, 20);
     const third = await throwDart(0, 20);
@@ -381,13 +383,14 @@ test('Übersicht zählt Score-Schwellen und Siege nach Profil, Modus und Kategor
       const players = [{ slot: 1, name: 'Anna', profileId: annaId }, { slot: 2, name: 'Ben', profileId: benId }];
       const duel = await dataStore.createDuel({ mode: '501', matchType: 'direct', players, startedAt: start });
       await dataStore.recordDuelLeg({
-        duelId: duel.id, mode: '501', winnerSlot: 1, startedAt: start + 1000, endedAt: start + 2000, matchComplete: false,
+        duelId: duel.id, mode: '501', winnerSlot: 1, startedAt: start + 2000, endedAt: start + 2000, matchComplete: false,
         players: [{ ...players[0], count100plus: 3, count140plus: 2, count180: 1 }, players[1]]
       });
 
       for (const [score, kind, offset] of [[120, '100+', 1100], [160, '160er', 1200], [180, '180er', 1300], [170, 'checkout', 1400], [170, 'manual', 1500]]) {
         await dataStore.addHighscore({ player: 'Anna', playerSlot: 1, profileId: annaId, duelId: duel.id, score, kind, ts: start + offset });
       }
+      await dataStore.addHighscore({ player: 'Anna', playerSlot: 1, profileId: annaId, duelId: duel.id, score: 160, kind: '160er', ts: start - 1000 });
       await dataStore.recordDuelLeg({
         duelId: duel.id, mode: '501', winnerSlot: 1, startedAt: start + 3000, endedAt: start + 4000,
         players: [{ ...players[0], count100plus: 2, count120plus: 2, count140plus: 1, count160plus: 1, count180: 1 }, players[1]]
@@ -442,6 +445,7 @@ test('Live gespielte Aufnahmen werden nach Leg-Ende vollständig in den neuen Sc
     await dataStore.savePlayers([{ slot: 1, name: 'Alice', active: true, profileId: aliceId }]);
     const started = await call('POST', '/api/duels/start', { matchType: 'single', mode: '301', checkoutRule: 'single', playerSlots: [1] });
     assert.equal(started.status, 200);
+    assert.ok(started.body.game.startedAt > 0);
     for (const points of [60, 60, 40]) {
       assert.equal((await call('POST', '/api/live/throw', { playerIndex: 0, points })).status, 200);
     }
@@ -458,6 +462,9 @@ test('Live gespielte Aufnahmen werden nach Leg-Ende vollständig in den neuen Sc
     assert.equal(storedDuel.status, 'finished', JSON.stringify(storedDuel));
     assert.equal(storedDuel.players[0].profile_id, aliceId, JSON.stringify(storedDuel.players));
     const storedPlayer = storedDuel.legs[0].players[0];
+    assert.equal(storedDuel.legs[0].started_at, started.body.game.startedAt);
+    const storedThrows = await dataStore.sqlite.get('SELECT COUNT(*) AS count FROM player_throw_segments WHERE duel_id = ? AND duel_leg_id = ?', [storedDuel.id, storedDuel.legs[0].id]);
+    assert.equal(storedThrows.count, 6);
     assert.deepEqual([storedPlayer.count_100plus, storedPlayer.count_120plus, storedPlayer.count_140plus, storedPlayer.count_160plus], [2, 2, 2, 1], JSON.stringify(finished.body.players[0].throws));
     const overview = await call('GET', '/api/highscores/overview');
     assert.equal(overview.status, 200);

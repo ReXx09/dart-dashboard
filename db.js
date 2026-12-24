@@ -1786,7 +1786,9 @@ class DataStore {
       FROM highscores h
       JOIN duels d ON d.id = h.duel_id AND d.status = 'finished'
       JOIN duel_legs l ON l.id = (
-        SELECT l2.id FROM duel_legs l2 WHERE l2.duel_id = h.duel_id AND l2.started_at <= h.ts
+        SELECT l2.id FROM duel_legs l2 WHERE l2.duel_id = h.duel_id
+          AND (l2.started_at <= h.ts OR
+            (l2.leg_number = 1 AND h.ts >= d.started_at AND h.ts <= l2.ended_at))
         ORDER BY l2.started_at DESC, l2.leg_number DESC LIMIT 1
       )
       JOIN duel_leg_players p ON p.duel_leg_id = l.id AND p.player_slot = h.player_slot

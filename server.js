@@ -1819,6 +1819,11 @@ async function recordDuelLegIfActive(state, winner) {
   const duelId = Number(state.game?.duelId || 0);
   const mode = String(state.game?.mode || '');
   if (!duelId || !GAME_MODES[mode]) return;
+  let startedAt = Number(state.game.startedAt || 0);
+  if (!startedAt) {
+    const duel = await dataStore.getDuel(duelId);
+    if (duel && Number(duel.total_legs || 0) === 0) startedAt = Number(duel.started_at || 0);
+  }
   const players = (Array.isArray(state.players) ? state.players : []).map(player => {
     const throwSummary = summarizePlayerThrows(player);
     return {
@@ -1852,7 +1857,7 @@ async function recordDuelLegIfActive(state, winner) {
     duelId,
     mode,
     winnerSlot: winner.slot,
-    startedAt: Number(state.game.startedAt || Date.now()),
+    startedAt: startedAt || Date.now(),
     players,
     eliminationEvents: mode === 'elimination' ? (Array.isArray(state.eliminationEvents) ? state.eliminationEvents : []) : [],
     matchComplete
@@ -3537,6 +3542,7 @@ app.post('/api/live/start', async (req, res) => {
     }
     const fresh = await defaultLiveState(mode, slots);
     fresh.game.status = 'running';
+    fresh.game.startedAt = Date.now();
     fresh.game.checkoutRule = checkoutRule;
     savedLiveMode = mode;
     savedCheckoutRule = checkoutRule;
@@ -3980,6 +3986,7 @@ app.post('/api/duels/start', async (req, res) => {
     const useFixedOrder = keepOrder && !tournament;
     const fresh = await defaultLiveState(mode, activeSlots, { keepOrder: useFixedOrder });
     fresh.game.status = 'running';
+    fresh.game.startedAt = Date.now();
     fresh.game.duelId = duel.id;
     fresh.game.checkoutRule = checkoutRule;
     fresh.game.selectedPlayerSlots = fresh.players.map(player => Number(player.slot));
