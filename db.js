@@ -48,6 +48,24 @@ function toBool(value) {
   return false;
 }
 
+function mapHighscoreRow(r) {
+  return {
+    id: Number(r.id || 0),
+    player: String(r.player || ''),
+    playerSlot: Number(r.playerSlot || 0) || null,
+    profileId: Number(r.profileId || 0) || null,
+    score: Number(r.score || 0),
+    kind: r.kind || null,
+    category: ['single', 'duel', 'group', 'tournament'].includes(String(r.category || '')) ? String(r.category) : (Number(r.duelId || 0) > 0 ? 'duel' : 'single'),
+    gameMode: r.gameMode || null,
+    checkoutRule: r.checkoutRule || null,
+    legWin: toBool(r.legWin),
+    duelId: Number(r.duelId || 0) || null,
+    eventKey: r.eventKey || null,
+    ts: Number(r.ts || 0)
+  };
+}
+
 function getThrowCorrectionValues(correction) {
   return [
     Number(correction.playerSlot),
@@ -220,6 +238,7 @@ class DataStore {
     }
 
     await this.ensureDuelSchema();
+    await this.ensureScoreThresholdSchema();
     await this.ensureEliminationSchema();
     await this.ensureProfileGradientSchema();
     await this.ensurePlayerProfileSchema();
@@ -826,6 +845,19 @@ class DataStore {
     try { await this.my.query('ALTER TABLE duel_leg_players ADD COLUMN first_nine_avg DECIMAL(8,2) NOT NULL DEFAULT 0'); } catch (_err) { }
     try { await this.my.query('ALTER TABLE duel_leg_players ADD COLUMN count_60plus INT NOT NULL DEFAULT 0'); } catch (_err) { }
     try { await this.my.query('ALTER TABLE duel_leg_players ADD COLUMN count_80plus INT NOT NULL DEFAULT 0'); } catch (_err) { }
+  }
+
+  async ensureScoreThresholdSchema() {
+    for (const column of ['count_120plus', 'count_160plus']) {
+      const query = `ALTER TABLE duel_leg_players ADD COLUMN ${this.isPostgres() ? 'IF NOT EXISTS ' : ''}${column} INTEGER`;
+      try {
+        if (this.isSQLite()) await this.sqlite.run(query);
+        else if (this.isPostgres()) await this.pg.query(query);
+        else await this.my.query(query);
+      } catch (error) {
+        if (!/duplicate column|already exists/i.test(String(error.message || ''))) throw error;
+      }
+    }
   }
 
   async ensureHighscoreModeColumn() {
@@ -1747,6 +1779,41 @@ class DataStore {
     return Promise.all(rows.map(row => this.getDuel(row.id)));
   }
 
+  async getLegacyScoreThresholdCounts() {
+    const query = `SELECT h.duel_id, h.player_slot,
+      SUM(CASE WHEN h.score >= 120 THEN 1 ELSE 0 END) AS count_120plus,
+      SUM(CASE WHEN h.score >= 160 THEN 1 ELSE 0 END) AS count_160plus
+      FROM highscores h
+      JOIN duels d ON d.id = h.duel_id AND d.status = 'finished'
+      JOIN duel_legs l ON l.id = (
+        SELECT l2.id FROM duel_legs l2 WHERE l2.duel_id = h.duel_id AND l2.started_at <= h.ts
+        ORDER BY l2.started_at DESC, l2.leg_number DESC LIMIT 1
+      )
+      JOIN duel_leg_players p ON p.duel_leg_id = l.id AND p.player_slot = h.player_slot
+      WHERE p.count_120plus IS NULL AND h.score BETWEEN 120 AND 180
+        AND h.kind IN ('100+', '140+', '150er', '151er', '154er', '157er', '160er',
+                       '161er', '164er', '167er', '171er', '174er', '177er', '180er')
+      GROUP BY h.duel_id, h.player_slot`;
+    if (this.isSQLite()) return this.sqlite.all(query);
+    if (this.isPostgres()) return (await this.pg.query(query)).rows;
+    return (await this.my.query(query))[0];
+  }
+
+  async getFinishedTournamentWinners() {
+    const query = `SELECT t.id, t.mode, t.winner_slot, p.profile_id,
+      COALESCE(p.player_name, CASE WHEN m.player_one_slot = t.winner_slot THEN m.player_one_name
+        WHEN m.player_two_slot = t.winner_slot THEN m.player_two_name END) AS player_name
+      FROM tournaments t
+      JOIN tournament_matches m ON m.tournament_id = t.id
+        AND m.round = (SELECT MAX(final_match.round) FROM tournament_matches final_match WHERE final_match.tournament_id = t.id)
+        AND m.status = 'finished' AND m.winner_slot = t.winner_slot
+      LEFT JOIN duel_players p ON p.duel_id = m.duel_id AND p.player_slot = t.winner_slot
+      WHERE t.status = 'finished' AND t.winner_slot IS NOT NULL`;
+    if (this.isSQLite()) return this.sqlite.all(query);
+    if (this.isPostgres()) return (await this.pg.query(query)).rows;
+    return (await this.my.query(query))[0];
+  }
+
   async listAvailableSeasons() {
     const queries = this.isSQLite()
       ? [
@@ -2083,10 +2150,13 @@ class DataStore {
     else await this.my.query('UPDATE player_throw_segments SET duel_leg_id = ? WHERE duel_id = ? AND thrown_at >= ? AND thrown_at <= ? AND duel_leg_id IS NULL', [legId, Number(duelId), Number(startedAt || endedAt), endedAt]);
 
     for (const player of Array.isArray(players) ? players : []) {
-      const stats = [legId, Number(duelId), Number(player.slot), String(player.name || 'Spieler'), Number(player.turns || 0), Number(player.totalScored || 0), Number(player.average || 0), Number(player.firstNineAvg || 0), Number(player.bestTurn || 0), Number(player.count60plus || 0), Number(player.count80plus || 0), Number(player.count100plus || 0), Number(player.count140plus || 0), Number(player.count171plus || 0), Number(player.count180 || 0), Number(player.checkoutAttempts || 0), Number(player.checkoutSuccess || 0), Number(player.lastCheckoutValue || 0), Number(player.busts || 0), Number(player.eliminations || 0), Number(player.eliminated || 0), Number(player.slot) === Number(winnerSlot) ? 1 : 0];
-      if (this.isSQLite()) await this.sqlite.run('INSERT INTO duel_leg_players (duel_leg_id, duel_id, player_slot, player_name, darts, scored, average, first_nine_avg, best_turn, count_60plus, count_80plus, count_100plus, count_140plus, count_171plus, count_180, checkout_attempts, checkout_success, checkout_highest, busts, eliminations, eliminated, won) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', stats);
-      else if (this.isPostgres()) await this.pg.query('INSERT INTO duel_leg_players (duel_leg_id, duel_id, player_slot, player_name, darts, scored, average, first_nine_avg, best_turn, count_60plus, count_80plus, count_100plus, count_140plus, count_171plus, count_180, checkout_attempts, checkout_success, checkout_highest, busts, eliminations, eliminated, won) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)', stats);
-      else await this.my.query('INSERT INTO duel_leg_players (duel_leg_id, duel_id, player_slot, player_name, darts, scored, average, first_nine_avg, best_turn, count_60plus, count_80plus, count_100plus, count_140plus, count_171plus, count_180, checkout_attempts, checkout_success, checkout_highest, busts, eliminations, eliminated, won) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', stats);
+      const stats = [legId, Number(duelId), Number(player.slot), String(player.name || 'Spieler'), Number(player.turns || 0), Number(player.totalScored || 0), Number(player.average || 0), Number(player.firstNineAvg || 0), Number(player.bestTurn || 0), Number(player.count60plus || 0), Number(player.count80plus || 0), Number(player.count100plus || 0), Number(player.count140plus || 0), Number(player.count171plus || 0), Number(player.count180 || 0), Number(player.checkoutAttempts || 0), Number(player.checkoutSuccess || 0), Number(player.lastCheckoutValue || 0), Number(player.busts || 0), Number(player.eliminations || 0), Number(player.eliminated || 0), Number(player.slot) === Number(winnerSlot) ? 1 : 0, player.count120plus == null ? null : Number(player.count120plus), player.count160plus == null ? null : Number(player.count160plus)];
+      const columns = 'duel_leg_id, duel_id, player_slot, player_name, darts, scored, average, first_nine_avg, best_turn, count_60plus, count_80plus, count_100plus, count_140plus, count_171plus, count_180, checkout_attempts, checkout_success, checkout_highest, busts, eliminations, eliminated, won, count_120plus, count_160plus';
+      const placeholders = stats.map((_, index) => this.isPostgres() ? '$' + (index + 1) : '?').join(', ');
+      const query = `INSERT INTO duel_leg_players (${columns}) VALUES (${placeholders})`;
+      if (this.isSQLite()) await this.sqlite.run(query, stats);
+      else if (this.isPostgres()) await this.pg.query(query, stats);
+      else await this.my.query(query, stats);
     }
     for (const event of Array.isArray(eliminationEvents) ? eliminationEvents : []) {
       const values = [Number(duelId), legId, Number(event.eliminatorSlot), String(event.eliminatorName || 'Spieler'), Number(event.eliminatedSlot), String(event.eliminatedName || 'Spieler'), Number(event.createdAt || endedAt)];
@@ -2465,21 +2535,28 @@ class DataStore {
       rows = result[0];
     }
 
-    return rows.map((r) => ({
-      id: Number(r.id || 0),
-      player: String(r.player || ''),
-      playerSlot: Number(r.playerSlot || 0) || null,
-      profileId: Number(r.profileId || 0) || null,
-      score: Number(r.score || 0),
-      kind: r.kind || null,
-      category: ['single', 'duel', 'group', 'tournament'].includes(String(r.category || '')) ? String(r.category) : (Number(r.duelId || 0) > 0 ? 'duel' : 'single'),
-      gameMode: r.gameMode || null,
-      checkoutRule: r.checkoutRule || null,
-      legWin: toBool(r.legWin),
-      duelId: Number(r.duelId || 0) || null,
-      eventKey: r.eventKey || null,
-      ts: Number(r.ts || 0)
-    }));
+    return rows.map(mapHighscoreRow);
+  }
+
+  async getDailyHighscoreCandidates(fromTs) {
+    const postgres = this.isPostgres();
+    const alias = name => postgres ? `"${name}"` : name;
+    const query = `WITH daily AS (
+      SELECT * FROM highscores
+      WHERE ts >= ${postgres ? '$1' : '?'} AND NOT (kind = 'elimination' AND leg_win = ${postgres ? 'TRUE' : '1'})
+    )
+    SELECT id, player, player_slot AS ${alias('playerSlot')}, profile_id AS ${alias('profileId')},
+      score, kind, category, game_mode AS ${alias('gameMode')}, checkout_rule AS ${alias('checkoutRule')},
+      leg_win AS ${alias('legWin')}, ts, duel_id AS ${alias('duelId')}, event_key AS ${alias('eventKey')}
+    FROM daily
+    WHERE score = (SELECT MAX(score) FROM daily)
+      OR (kind = 'checkout' AND score = (SELECT MAX(score) FROM daily WHERE kind = 'checkout'))
+    ORDER BY score DESC, ts ASC, id ASC`;
+    let rows;
+    if (this.isSQLite()) rows = await this.sqlite.all(query, [fromTs]);
+    else if (postgres) rows = (await this.pg.query(query, [fromTs])).rows;
+    else rows = (await this.my.query(query, [fromTs]))[0];
+    return rows.map(mapHighscoreRow);
   }
 
   async addHighscore(entry) {

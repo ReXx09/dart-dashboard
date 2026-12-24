@@ -1492,6 +1492,7 @@
     <section class="tournament-bracket" id="tournamentBracketOverlayContent"></section>
   </div>
 
+  <script src="/daily-highscore-display.js?v=1"></script>
   <script>
     let liveState = null;
     let countdownTimer = null;
@@ -1505,6 +1506,7 @@
     let eventEffects = null;
     let dailyDisplaySettings = { mode: 'alternate', intervalMs: 5000 };
     let dailyDisplayTimer = null;
+    let dailyRefreshTimer = null;
     const eventTarget = 'browser';
     let duelStatsTimer = null;
     let duelStatsScheduledFor = '';
@@ -3645,14 +3647,21 @@
 
     // ── Täglicher Höchstwert ──
     let dailyHighscoreCache = null;
+    let dailyHighscoreLoading = false;
     async function loadDailyHighscore() {
+      if (dailyHighscoreLoading) return;
+      dailyHighscoreLoading = true;
       try {
-        const r = await fetch('/api/highscores/daily');
-        if (!r.ok) return;
+        const r = await fetch('/api/highscores/daily?summary=1', { cache: 'no-store' });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
         const data = await r.json();
         dailyHighscoreCache = data;
         renderDailyHighscore(data);
-      } catch {}
+      } catch (error) {
+        console.error('[Tages-Highscore] Laden fehlgeschlagen:', error);
+      } finally {
+        dailyHighscoreLoading = false;
+      }
     }
     function renderDailyHighscore(data) {
       const el = document.getElementById('dailyHsDisplay');
@@ -3663,8 +3672,7 @@
         return;
       }
       el.style.display = '';
-      const showCheckout = mode === 'checkout' || (mode === 'alternate' && Math.floor(Date.now() / dailyDisplaySettings.intervalMs) % 2 === 0);
-      const best = showCheckout ? data && data.bestCheckout : data && data.best;
+      const { showCheckout, best } = selectDailyHighscore(data, dailyDisplaySettings, Date.now());
       const label = showCheckout ? 'Höchster Checkout' : 'Tages-Highscore';
       const playerName = String(best && best.player || '').trim().toLowerCase();
       const player = liveState && Array.isArray(liveState.players)
@@ -3687,7 +3695,11 @@
 
     function startDailyDisplayTimer() {
       if (dailyDisplayTimer) clearInterval(dailyDisplayTimer);
+      if (dailyRefreshTimer) clearInterval(dailyRefreshTimer);
       dailyDisplayTimer = setInterval(() => renderDailyHighscore(dailyHighscoreCache), 1000);
+      dailyRefreshTimer = setInterval(() => {
+        if (dailyDisplaySettings.mode !== 'off') loadDailyHighscore();
+      }, 15000);
     }
 
     // ── Leg-Neustart ──

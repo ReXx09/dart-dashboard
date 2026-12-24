@@ -114,8 +114,37 @@ test('summarizePlayerThrows leitet Aufnahme- und Leg-Werte aus Würfen ab', () =
   assert.equal(summary.average, 135.5);
   assert.equal(summary.bestTurn, 171);
   assert.equal(summary.count100plus, 2);
+  assert.equal(summary.count120plus, 1);
+  assert.equal(summary.count160plus, 1);
   assert.equal(summary.busts, 1);
   assert.deepEqual(summary.completeTurnScores, [100, 171]);
+});
+
+test('120+ und 160+ zählen vollständige Aufnahmen einschließlich höherer Scores', () => {
+  const scores = [100, 119, 120, 139, 140, 159, 160, 180];
+  const summary = summarizePlayerThrows({ throws: scores.flatMap(score => [
+    { points: Math.min(score, 60) },
+    { points: Math.min(Math.max(score - 60, 0), 60) },
+    { points: Math.max(score - 120, 0) }
+  ]) });
+  assert.equal(summary.count100plus, 8);
+  assert.equal(summary.count120plus, 6);
+  assert.equal(summary.count140plus, 4);
+  assert.equal(summary.count160plus, 2);
+  assert.equal(summary.count180, 1);
+});
+
+test('Überwürfe und abgebrochene Aufnahmen verschieben keine folgenden Score-Zähler', () => {
+  const summary = summarizePlayerThrows({ throws: [
+    { turnId: 1, points: 60 }, { turnId: 1, points: 60 }, { turnId: 1, points: 20, bust: true },
+    { turnId: 2, points: 60 }, { turnId: 2, points: 60, bust: true },
+    { turnId: 3, points: 60 }, { turnId: 3, points: 60 }, { turnId: 3, points: 40 },
+    { turnId: 4, points: 60 }, { turnId: 4, points: 60 }, { turnId: 4, points: 60 }
+  ] });
+  assert.deepEqual(summary.completeTurnScores, [0, 160, 180]);
+  assert.equal(summary.count120plus, 2);
+  assert.equal(summary.count140plus, 2);
+  assert.equal(summary.count160plus, 2);
 });
 
 test('correctLatestThrow aktualisiert Wurf, Aufnahme und Restscore', () => {

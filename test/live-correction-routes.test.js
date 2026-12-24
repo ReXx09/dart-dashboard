@@ -8,6 +8,7 @@ const sqliteFile = path.join(os.tmpdir(), `dart-dashboard-routes-${process.pid}-
 process.env.DB_CLIENT = 'sqlite';
 process.env.DB_SQLITE_FILE = sqliteFile;
 process.env.PLAYER_SWITCH_DELAY_MS = '300';
+process.env.SINGLE_PLAYER_SWITCH_DELAY_MS = '300';
 
 const { app, dataStore } = require('../server');
 
@@ -370,5 +371,97 @@ test('Profilstatistik, Verlauf und Segmente bleiben getrennt, wenn ein anderes P
 
     assert.equal((await call('GET', '/api/profiles/9999/stats')).status, 404);
     assert.equal((await call('GET', `/api/profiles/${annaId}/stats?season=abc`)).status, 400);
+  });
+});
+
+test('Übersicht zählt Score-Schwellen und Siege nach Profil, Modus und Kategorie', async () => {
+    await withApp(async call => {
+      const [annaId, benId] = await dataStore.saveProfiles([{ name: 'Anna' }, { name: 'Ben' }]);
+      const start = Date.now() - 60000;
+      const players = [{ slot: 1, name: 'Anna', profileId: annaId }, { slot: 2, name: 'Ben', profileId: benId }];
+      const duel = await dataStore.createDuel({ mode: '501', matchType: 'direct', players, startedAt: start });
+      await dataStore.recordDuelLeg({
+        duelId: duel.id, mode: '501', winnerSlot: 1, startedAt: start + 1000, endedAt: start + 2000, matchComplete: false,
+        players: [{ ...players[0], count100plus: 3, count140plus: 2, count180: 1 }, players[1]]
+      });
+
+      for (const [score, kind, offset] of [[120, '100+', 1100], [160, '160er', 1200], [180, '180er', 1300], [170, 'checkout', 1400], [170, 'manual', 1500]]) {
+        await dataStore.addHighscore({ player: 'Anna', playerSlot: 1, profileId: annaId, duelId: duel.id, score, kind, ts: start + offset });
+      }
+      await dataStore.recordDuelLeg({
+        duelId: duel.id, mode: '501', winnerSlot: 1, startedAt: start + 3000, endedAt: start + 4000,
+        players: [{ ...players[0], count100plus: 2, count120plus: 2, count140plus: 1, count160plus: 1, count180: 1 }, players[1]]
+      });
+      await dataStore.addHighscore({ player: 'Anna', playerSlot: 1, profileId: annaId, duelId: duel.id, score: 180, kind: '180er', ts: start + 3100 });
+
+      const switched = [{ slot: 2, name: 'Anna', profileId: annaId }, { slot: 1, name: 'Ben', profileId: benId }, { slot: 3, name: 'Gast' }];
+      const group = await dataStore.createDuel({ mode: '301', matchType: 'group', players: switched, startedAt: start + 5000 });
+      await dataStore.recordDuelLeg({
+        duelId: group.id, mode: '301', winnerSlot: 2, startedAt: start + 6000, endedAt: start + 7000,
+        players: [{ ...switched[0], count100plus: 1, count120plus: 1, count140plus: 0, count160plus: 0 }, switched[1], switched[2]]
+      });
+
+      const tournamentPlayers = players.concat([{ slot: 3, name: 'Carol' }, { slot: 4, name: 'Dora' }]);
+      const tournament = await dataStore.createTournament({ mode: '301', players: tournamentPlayers });
+      const finishMatch = async (duel, matchId, winnerSlot) => {
+        const participants = duel.players.map(player => ({
+          slot: player.player_slot, name: player.player_name, profileId: player.profile_id,
+          count120plus: 0, count160plus: 0
+        }));
+        await dataStore.recordDuelLeg({ duelId: duel.id, mode: '301', winnerSlot, startedAt: Date.now() - 1000, players: participants });
+        return dataStore.advanceTournament(tournament.id, matchId, winnerSlot, participants);
+      };
+      const semifinal = await finishMatch(tournament.duel, tournament.matchId, 1);
+      const final = await finishMatch(semifinal.nextDuel, semifinal.nextMatch.id, 3);
+      assert.equal(final.nextDuel.players.find(player => player.player_slot === 1).profile_id, null);
+      await finishMatch(final.nextDuel, final.nextMatch.id, 1);
+      await dataStore.createTournament({ mode: '301', players });
+      await dataStore.savePlayers([{ slot: 1, name: 'Ben', profileId: benId }, { slot: 2, name: 'Anna', profileId: annaId }]);
+
+      const response = await call('GET', '/api/highscores/overview');
+      assert.equal(response.status, 200, JSON.stringify(response.body));
+      const metrics = response.body.metrics;
+      const value = (metric, mode, category, profileId = annaId) =>
+        (metrics[metric].find(entry => entry.profileId === profileId && entry.mode === mode && entry.category === category) || {})[metric] || 0;
+      assert.deepEqual(['count100Plus', 'count120Plus', 'count140Plus', 'count160Plus', 'count180'].map(metric => value(metric, 'gesamt', 'all')), [6, 6, 3, 3, 2]);
+      assert.deepEqual(['duelWins', 'groupWins', 'tournamentWins'].map(metric => value(metric, 'gesamt', 'all')), [1, 1, 1]);
+      assert.equal(value('count120Plus', 'gesamt', 'duel'), 5);
+      assert.equal(value('count120Plus', '301', 'all'), 1);
+      assert.equal(value('duelWins', '501', 'all'), 1);
+      assert.equal(value('duelWins', '301', 'all'), 0);
+      assert.equal(value('groupWins', '301', 'group'), 1);
+      assert.equal(value('tournamentWins', '301', 'tournament'), 1);
+      assert.equal(value('tournamentWins', 'gesamt', 'all', benId), 0);
+      assert.equal(metrics.count120Plus.filter(entry => entry.mode === '301' && entry.category === 'all' && entry.profileId === annaId).length, 1);
+  });
+});
+
+test('Live gespielte Aufnahmen werden nach Leg-Ende vollständig in den neuen Schwellen gespeichert', async () => {
+  await withApp(async call => {
+    const [aliceId] = await dataStore.saveProfiles([{ name: 'Alice' }]);
+    await dataStore.savePlayers([{ slot: 1, name: 'Alice', active: true, profileId: aliceId }]);
+    const started = await call('POST', '/api/duels/start', { matchType: 'single', mode: '301', checkoutRule: 'single', playerSlots: [1] });
+    assert.equal(started.status, 200);
+    for (const points of [60, 60, 40]) {
+      assert.equal((await call('POST', '/api/live/throw', { playerIndex: 0, points })).status, 200);
+    }
+    await wait(800);
+    assert.equal((await call('GET', '/api/live/state')).body.game.turnId, 2);
+    let finished;
+    for (const points of [60, 60, 21]) {
+      finished = await call('POST', '/api/live/throw', { playerIndex: 0, points });
+      assert.equal(finished.status, 200);
+    }
+    assert.equal(finished.body.game.status, 'leg-finished', JSON.stringify(finished.body));
+    await wait(500);
+    const storedDuel = await dataStore.getDuel(started.body.game.duelId);
+    assert.equal(storedDuel.status, 'finished', JSON.stringify(storedDuel));
+    assert.equal(storedDuel.players[0].profile_id, aliceId, JSON.stringify(storedDuel.players));
+    const storedPlayer = storedDuel.legs[0].players[0];
+    assert.deepEqual([storedPlayer.count_100plus, storedPlayer.count_120plus, storedPlayer.count_140plus, storedPlayer.count_160plus], [2, 2, 2, 1], JSON.stringify(finished.body.players[0].throws));
+    const overview = await call('GET', '/api/highscores/overview');
+    assert.equal(overview.status, 200);
+    const alice = overview.body.profileStats.find(entry => entry.profileId === aliceId);
+    assert.deepEqual([alice.count100Plus, alice.count120Plus, alice.count140Plus, alice.count160Plus], [2, 2, 2, 1]);
   });
 });

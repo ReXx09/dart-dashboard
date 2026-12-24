@@ -1833,7 +1833,9 @@ async function recordDuelLegIfActive(state, winner) {
       count60plus: throwSummary.count60plus,
       count80plus: throwSummary.count80plus,
       count100plus: throwSummary.count100plus,
+      count120plus: throwSummary.count120plus,
       count140plus: throwSummary.count140plus,
+      count160plus: throwSummary.count160plus,
       count171plus: throwSummary.count171plus,
       count180: throwSummary.count180,
       checkoutAttempts: player.checkoutAttempts,
@@ -4677,12 +4679,38 @@ app.get('/api/highscores/daily', async (_req, res) => {
     todayStart.setHours(0, 0, 0, 0);
     const fromTs = todayStart.getTime();
     // Erst auf heute filtern, dann begrenzen – sonst fallen niedrige Checkouts aus dem Top-500-Fenster aller Tage.
-    const all = await getHighscores('', { includeActive: true, fromTs, limit: 5000 });
-    const today = all.filter(e => Number(e.ts) >= fromTs).sort((a, b) => Number(b.score || 0) - Number(a.score || 0) || Number(b.ts || 0) - Number(a.ts || 0));
-    const best = today.length > 0 ? today[0] : null;
-    const checkouts = today.filter(entry => entry.kind === 'checkout');
-    const bestCheckout = checkouts.length > 0 ? checkouts[0] : null;
-    res.json({ best, bestCheckout, count: today.length, list: today });
+    const summaryOnly = _req.query.summary === '1';
+    const [all, candidates] = await Promise.all([
+      summaryOnly ? Promise.resolve(null) : getHighscores('', { includeActive: true, fromTs, limit: 5000 }),
+      dataStore.getDailyHighscoreCandidates(fromTs)
+    ]);
+    const profileIdsByName = new Map();
+    for (const entry of candidates) {
+      const name = entry.player.trim().toLowerCase();
+      if (!name || !entry.profileId) continue;
+      if (!profileIdsByName.has(name)) profileIdsByName.set(name, entry.profileId);
+      else if (profileIdsByName.get(name) !== entry.profileId) profileIdsByName.set(name, null);
+    }
+    function distinctPlayers(entries) {
+      const seen = new Set();
+      return entries.filter(entry => {
+        const identity = resolvePlayerIdentity({ profileId: entry.profileId, name: entry.player, slot: entry.playerSlot }, profileIdsByName);
+        if (seen.has(identity)) return false;
+        seen.add(identity);
+        return true;
+      });
+    }
+    const topScore = candidates.length ? candidates[0].score : null;
+    const bestPlayers = distinctPlayers(candidates.filter(entry => entry.score === topScore));
+    const checkouts = candidates.filter(entry => entry.kind === 'checkout');
+    const bestCheckoutPlayers = distinctPlayers(checkouts.filter(entry => entry.score === (checkouts[0] && checkouts[0].score)));
+    const result = { best: bestPlayers[0] || null, bestCheckout: bestCheckoutPlayers[0] || null, bestPlayers, bestCheckoutPlayers };
+    if (!summaryOnly) {
+      const today = all.filter(e => Number(e.ts) >= fromTs).sort((a, b) => Number(b.score || 0) - Number(a.score || 0) || Number(b.ts || 0) - Number(a.ts || 0));
+      result.count = today.length;
+      result.list = today;
+    }
+    res.json(result);
   } catch (err) { res.status(500).json({ error: 'Daily-Highscore fehlgeschlagen: ' + err.message }); }
 });
 
@@ -4694,7 +4722,47 @@ app.get('/api/highscores/overview', async (_req, res) => {
     const profilesById = new Map(profiles.map(profile => [Number(profile.id), profile]));
 
     const grouped = new Map();
-    const duels = await dataStore.listFinishedDuelsForStats();
+    const [duels, historicalScores, tournamentWinners] = await Promise.all([
+      dataStore.listFinishedDuelsForStats(),
+      dataStore.getLegacyScoreThresholdCounts(),
+      dataStore.getFinishedTournamentWinners()
+    ]);
+    const historicalScoresByPlayer = new Map(historicalScores.map(row => [Number(row.duel_id) + ':' + Number(row.player_slot), row]));
+    const getGroup = (category, mode, profileId, player) => {
+      const key = category + ':' + mode + ':' + profileId;
+      if (!grouped.has(key)) grouped.set(key, {
+        profileId,
+        player,
+        mode,
+        category,
+        count180: 0,
+        count171Plus: 0,
+        count160Plus: 0,
+        count140Plus: 0,
+        count120Plus: 0,
+        count100Plus: 0,
+        darts: 0,
+        totalScored: 0,
+        firstNineTotal: 0,
+        firstNineCount: 0,
+        checkoutAttempts: 0,
+        checkoutSuccess: 0,
+        highestCheckout: 0,
+        checkoutByRule: {
+          single: { attempts: 0, success: 0, highest: 0 },
+          double: { attempts: 0, success: 0, highest: 0 },
+          master: { attempts: 0, success: 0, highest: 0 }
+        },
+        gamesPlayed: 0,
+        gamesWon: 0,
+        duelWins: 0,
+        groupWins: 0,
+        tournamentWins: 0,
+        legsPlayed: 0,
+        legsWon: 0
+      });
+      return grouped.get(key);
+    };
     for (const duel of duels) {
       const category = ['single', 'duel', 'group', 'tournament'].includes(String(duel.category || '')) ? duel.category : 'duel';
       const mode = String(duel.mode || '501');
@@ -4702,36 +4770,18 @@ app.get('/api/highscores/overview', async (_req, res) => {
         const slot = Number(player.player_slot);
         const storedProfileId = Number(player.profile_id || 0);
         const profileId = resolvePlayerIdentity({ profileId: profilesById.has(storedProfileId) ? storedProfileId : null, name: player.player_name, slot }, profileIdsByName);
-        const key = category + ':' + mode + ':' + profileId;
-        if (!grouped.has(key)) grouped.set(key, {
-          profileId,
-          player: player.player_name,
-          mode,
-          category,
-          count180: 0,
-          count171Plus: 0,
-          count140Plus: 0,
-          count100Plus: 0,
-          darts: 0,
-          totalScored: 0,
-          firstNineTotal: 0,
-          firstNineCount: 0,
-          checkoutAttempts: 0,
-          checkoutSuccess: 0,
-          highestCheckout: 0,
-          checkoutByRule: {
-            single: { attempts: 0, success: 0, highest: 0 },
-            double: { attempts: 0, success: 0, highest: 0 },
-            master: { attempts: 0, success: 0, highest: 0 }
-          },
-          gamesPlayed: 0,
-          gamesWon: 0,
-          legsPlayed: 0,
-          legsWon: 0
-        });
-        const entry = grouped.get(key);
+        const entry = getGroup(category, mode, profileId, player.player_name);
         entry.gamesPlayed += 1;
-        if (Number(duel.winner_slot) === slot) entry.gamesWon += 1;
+        if (Number(duel.winner_slot) === slot) {
+          entry.gamesWon += 1;
+          if (category === 'duel') entry.duelWins += 1;
+          if (category === 'group') entry.groupWins += 1;
+        }
+        const historical = historicalScoresByPlayer.get(Number(duel.id) + ':' + slot);
+        if (historical) {
+          entry.count120Plus += Number(historical.count_120plus || 0);
+          entry.count160Plus += Number(historical.count_160plus || 0);
+        }
         for (const leg of duel.legs || []) {
           const legPlayer = (leg.players || []).find(item => Number(item.player_slot) === slot);
           if (!legPlayer) continue;
@@ -4741,7 +4791,9 @@ app.get('/api/highscores/overview', async (_req, res) => {
           entry.totalScored += Number(legPlayer.scored || 0);
           entry.count180 += Number(legPlayer.count_180 || 0);
           entry.count171Plus += Number(legPlayer.count_171plus || 0);
+          entry.count160Plus += Number(legPlayer.count_160plus || 0);
           entry.count140Plus += Number(legPlayer.count_140plus || 0);
+          entry.count120Plus += Number(legPlayer.count_120plus || 0);
           entry.count100Plus += Number(legPlayer.count_100plus || 0);
           entry.checkoutAttempts += Number(legPlayer.checkout_attempts || 0);
           entry.checkoutSuccess += Number(legPlayer.checkout_success || 0);
@@ -4760,6 +4812,16 @@ app.get('/api/highscores/overview', async (_req, res) => {
           }
         }
       }
+    }
+    for (const winner of tournamentWinners) {
+      const name = String(winner.player_name || '').trim();
+      if (!name) {
+        console.warn('[Highscore-Übersicht] Turniersieger ohne gespeicherten Spielernamen:', winner.id);
+        continue;
+      }
+      const storedProfileId = Number(winner.profile_id || 0);
+      const profileId = resolvePlayerIdentity({ profileId: profilesById.has(storedProfileId) ? storedProfileId : null, name, slot: winner.winner_slot }, profileIdsByName);
+      getGroup('tournament', String(winner.mode || '501'), profileId, name).tournamentWins += 1;
     }
     const groupedEntries = Array.from(grouped.values()).map(entry => addDerivedMetrics({
       ...entry,
@@ -4783,17 +4845,19 @@ app.get('/api/highscores/overview', async (_req, res) => {
       trackingSince: null
     }));
     const categoryGroups = new Map();
-    for (const entry of groupedEntries) {
-      const key = entry.category + ':' + entry.profileId;
-      if (!categoryGroups.has(key)) {
-        categoryGroups.set(key, {
+    const modeGroups = new Map();
+    const addToGroup = (groups, key, mode, category, entry) => {
+      if (!groups.has(key)) {
+        groups.set(key, {
           profileId: entry.profileId,
           player: entry.player,
-          mode: 'gesamt',
-          category: entry.category,
+          mode,
+          category,
           count180: 0,
           count171Plus: 0,
+          count160Plus: 0,
           count140Plus: 0,
+          count120Plus: 0,
           count100Plus: 0,
           darts: 0,
           totalScored: 0,
@@ -4809,14 +4873,19 @@ app.get('/api/highscores/overview', async (_req, res) => {
           },
           gamesPlayed: 0,
           gamesWon: 0,
+          duelWins: 0,
+          groupWins: 0,
+          tournamentWins: 0,
           legsPlayed: 0,
           legsWon: 0
         });
       }
-      const total = categoryGroups.get(key);
+      const total = groups.get(key);
       total.count180 += entry.count180;
       total.count171Plus += entry.count171Plus;
+      total.count160Plus += entry.count160Plus;
       total.count140Plus += entry.count140Plus;
+      total.count120Plus += entry.count120Plus;
       total.count100Plus += entry.count100Plus;
       total.darts += entry.darts;
       total.totalScored += entry.totalScored;
@@ -4827,6 +4896,9 @@ app.get('/api/highscores/overview', async (_req, res) => {
       total.highestCheckout = Math.max(total.highestCheckout, entry.highestCheckout);
       total.gamesPlayed += entry.gamesPlayed;
       total.gamesWon += entry.gamesWon;
+      total.duelWins += entry.duelWins;
+      total.groupWins += entry.groupWins;
+      total.tournamentWins += entry.tournamentWins;
       total.legsPlayed += entry.legsPlayed;
       total.legsWon += entry.legsWon;
       for (const rule of ['single', 'double', 'master']) {
@@ -4834,8 +4906,12 @@ app.get('/api/highscores/overview', async (_req, res) => {
         total.checkoutByRule[rule].success += entry.checkoutByRule[rule].success;
         total.checkoutByRule[rule].highest = Math.max(total.checkoutByRule[rule].highest, entry.checkoutByRule[rule].highest);
       }
+    };
+    for (const entry of groupedEntries) {
+      addToGroup(categoryGroups, entry.category + ':' + entry.profileId, 'gesamt', entry.category, entry);
+      addToGroup(modeGroups, entry.mode + ':' + entry.profileId, entry.mode, 'all', entry);
     }
-    const categoryEntries = Array.from(categoryGroups.values()).map(entry => addDerivedMetrics({
+    const aggregateEntry = entry => addDerivedMetrics({
       ...entry,
       firstNineSamples: entry.firstNineCount,
       matchesPlayed: entry.gamesPlayed,
@@ -4854,7 +4930,9 @@ app.get('/api/highscores/overview', async (_req, res) => {
       checkoutRateMaster: entry.checkoutByRule.master.attempts > 0 ? Number((entry.checkoutByRule.master.success / entry.checkoutByRule.master.attempts * 100).toFixed(1)) : null,
       gamesWon: entry.gamesWon,
       trackingSince: null
-    }));
+    });
+    const categoryEntries = Array.from(categoryGroups.values()).map(aggregateEntry);
+    const modeEntries = Array.from(modeGroups.values()).map(aggregateEntry);
     // Gesamtwerte je Profil kommen ausschliesslich aus den gespeicherten Begegnungen (duel_players.profile_id).
     // player_stats haengt an der Slot-Nummer und wuerde bei Slot-Wechseln Werte dem falschen Profil zuordnen.
     const emptyTotal = (profileId, player) => ({
@@ -4862,7 +4940,7 @@ app.get('/api/highscores/overview', async (_req, res) => {
       player,
       mode: 'gesamt',
       category: 'all',
-      count180: 0, count171Plus: 0, count140Plus: 0, count100Plus: 0,
+      count180: 0, count171Plus: 0, count160Plus: 0, count140Plus: 0, count120Plus: 0, count100Plus: 0,
       darts: 0, totalScored: 0, firstNineTotal: 0, firstNineCount: 0,
       checkoutAttempts: 0, checkoutSuccess: 0, highestCheckout: 0,
       checkoutByRule: {
@@ -4870,13 +4948,13 @@ app.get('/api/highscores/overview', async (_req, res) => {
         double: { attempts: 0, success: 0, highest: 0 },
         master: { attempts: 0, success: 0, highest: 0 }
       },
-      gamesPlayed: 0, gamesWon: 0, legsPlayed: 0, legsWon: 0
+      gamesPlayed: 0, gamesWon: 0, duelWins: 0, groupWins: 0, tournamentWins: 0, legsPlayed: 0, legsWon: 0
     });
     const totalsById = new Map(profiles.map(profile => [Number(profile.id), emptyTotal(Number(profile.id), profile.name)]));
     for (const entry of groupedEntries) {
       if (!totalsById.has(entry.profileId)) totalsById.set(entry.profileId, emptyTotal(entry.profileId, entry.player));
       const total = totalsById.get(entry.profileId);
-      for (const field of ['count180', 'count171Plus', 'count140Plus', 'count100Plus', 'darts', 'totalScored', 'firstNineCount', 'checkoutAttempts', 'checkoutSuccess', 'gamesPlayed', 'gamesWon', 'legsPlayed', 'legsWon']) total[field] += Number(entry[field] || 0);
+      for (const field of ['count180', 'count171Plus', 'count160Plus', 'count140Plus', 'count120Plus', 'count100Plus', 'darts', 'totalScored', 'firstNineCount', 'checkoutAttempts', 'checkoutSuccess', 'gamesPlayed', 'gamesWon', 'duelWins', 'groupWins', 'tournamentWins', 'legsPlayed', 'legsWon']) total[field] += Number(entry[field] || 0);
       total.firstNineTotal += Number(entry.firstNineAverage || 0) * Number(entry.firstNineCount || 0);
       total.highestCheckout = Math.max(total.highestCheckout, Number(entry.highestCheckout || 0));
       for (const rule of ['single', 'double', 'master']) {
@@ -4906,7 +4984,7 @@ app.get('/api/highscores/overview', async (_req, res) => {
       });
     });
     const profileStats = totalEntries.filter(entry => profilesById.has(Number(entry.profileId)));
-    const overviewEntries = totalEntries.filter(entry => entry.gamesPlayed > 0).concat(groupedEntries, categoryEntries);
+    const overviewEntries = totalEntries.filter(entry => entry.gamesPlayed > 0 || entry.tournamentWins > 0).concat(groupedEntries, categoryEntries, modeEntries);
     const ranked = (field, predicate = value => value > 0) => overviewEntries
       .filter(entry => predicate(entry[field], entry))
       .sort((a, b) => b[field] - a[field]);
@@ -4937,8 +5015,13 @@ app.get('/api/highscores/overview', async (_req, res) => {
     res.json({ trackingMode: 'gesamt', modes, categories, players: profiles.map(profile => ({ profileId: Number(profile.id), player: profile.name })), profileStats, metrics: {
       count180: ranked('count180'),
       count171Plus: ranked('count171Plus'),
+      count160Plus: ranked('count160Plus'),
       count140Plus: ranked('count140Plus'),
+      count120Plus: ranked('count120Plus'),
       count100Plus: ranked('count100Plus'),
+      duelWins: ranked('duelWins'),
+      groupWins: ranked('groupWins'),
+      tournamentWins: ranked('tournamentWins'),
       checkoutRate: ranked('checkoutRate', (_value, entry) => entry.checkoutAttempts > 0),
       checkoutRateSingle: overviewEntries.filter(entry => entry.checkoutByRule && entry.checkoutByRule.single.attempts > 0).map(entry => ({ ...entry, checkoutRateSingle: entry.checkoutByRule.single.rate })).sort((a, b) => b.checkoutRateSingle - a.checkoutRateSingle),
       checkoutRateDouble: overviewEntries.filter(entry => entry.checkoutByRule && entry.checkoutByRule.double.attempts > 0).map(entry => ({ ...entry, checkoutRateDouble: entry.checkoutByRule.double.rate })).sort((a, b) => b.checkoutRateDouble - a.checkoutRateDouble),
@@ -5408,6 +5491,9 @@ function createFireTvServer() {
 
   fireTvApp.use('/icons', express.static(path.join(__dirname, 'public', 'icons')));
   fireTvApp.use('/sounds', express.static(path.join(__dirname, 'public', 'sounds')));
+  fireTvApp.get('/daily-highscore-display.js', (_req, res) => {
+    res.sendFile(path.join(__dirname, 'public', 'daily-highscore-display.js'));
+  });
 
   fireTvApp.use('/api', proxyToBrowser);
 
