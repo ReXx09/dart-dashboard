@@ -493,7 +493,7 @@
           </div>
         </div>
         <div class="metric-grid" id="metricGrid"></div>
-        <p class="metric-note">100+, 120+, 140+ und 160+ zählen vollständige Aufnahmen ab dem jeweiligen Wert; höhere Scores zählen daher mehrfach. * 120+ und 160+: Ältere Werte stammen aus gespeicherten Score-Einträgen und können unvollständig sein. Einträge ohne Begegnungszuordnung werden nicht berücksichtigt. Berücksichtigt werden abgeschlossene Begegnungen; Turniersiege zählen vollständige Turniere.</p>
+        <p class="metric-note">100+, 120+, 140+ und 160+ zählen vollständige Aufnahmen ab dem jeweiligen Wert; höhere Scores zählen daher mehrfach. * 120+ und 160+: Ältere Werte können unvollständig sein. Unzugeordnete Score-Einträge zählen unabhängig vom Begegnungsstatus mit und können bereits in einer Begegnung enthalten sein. Begegnungswerte stammen aus abgeschlossenen Begegnungen; Turniersiege zählen vollständige Turniere.</p>
       </section>
     </div>
 
@@ -751,7 +751,7 @@
         overviewData = await overviewResponse.json();
         const modeSelect = document.getElementById('overviewMode');
         modeSelect.innerHTML = (overviewData.modes || ['gesamt']).map(mode => '<option value="' + escapeHtml(mode) + '">' + escapeHtml(mode === 'gesamt' ? 'Gesamt' : mode) + '</option>').join('');
-        const categoryLabels = { all: 'Alle Kategorien', single: 'Solospiele', duel: 'Duelle', group: 'Begegnungen', tournament: 'Turniere' };
+        const categoryLabels = { all: 'Alle Kategorien', single: 'Solospiele', duel: 'Duelle', group: 'Begegnungen', tournament: 'Turniere', unassigned: 'Nicht zugeordnet' };
         const categorySelect = document.getElementById('overviewCategory');
         categorySelect.innerHTML = (overviewData.categories || ['all']).map(category => '<option value="' + escapeHtml(category) + '">' + escapeHtml(categoryLabels[category] || category) + '</option>').join('');
         if ([...categorySelect.options].some(option => option.value === selectedOverviewCategory)) categorySelect.value = selectedOverviewCategory;

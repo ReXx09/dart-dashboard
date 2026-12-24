@@ -6,6 +6,8 @@ const sqlite3 = require('sqlite3');
 const { Pool } = require('pg');
 const mysql = require('mysql2/promise');
 
+const SCORE_HIGHSCORE_KINDS = "'100+', '140+', '150er', '151er', '154er', '157er', '160er', '161er', '164er', '167er', '171er', '174er', '177er', '180er'";
+
 function getDuelCategory(participantCount) {
   const count = Number(participantCount);
   if (count === 2) return { category: 'duel', categoryLabel: '2-Player-Duell' };
@@ -1793,9 +1795,25 @@ class DataStore {
       )
       JOIN duel_leg_players p ON p.duel_leg_id = l.id AND p.player_slot = h.player_slot
       WHERE p.count_120plus IS NULL AND h.score BETWEEN 120 AND 180
-        AND h.kind IN ('100+', '140+', '150er', '151er', '154er', '157er', '160er',
-                       '161er', '164er', '167er', '171er', '174er', '177er', '180er')
+        AND h.kind IN (${SCORE_HIGHSCORE_KINDS})
       GROUP BY h.duel_id, h.player_slot`;
+    if (this.isSQLite()) return this.sqlite.all(query);
+    if (this.isPostgres()) return (await this.pg.query(query)).rows;
+    return (await this.my.query(query))[0];
+  }
+
+  async getUnassignedScoreThresholdCounts() {
+    const query = `SELECT player, profile_id, game_mode,
+      COUNT(*) AS count_100plus,
+      SUM(CASE WHEN score >= 120 THEN 1 ELSE 0 END) AS count_120plus,
+      SUM(CASE WHEN score >= 140 THEN 1 ELSE 0 END) AS count_140plus,
+      SUM(CASE WHEN score >= 160 THEN 1 ELSE 0 END) AS count_160plus,
+      SUM(CASE WHEN score >= 171 THEN 1 ELSE 0 END) AS count_171plus,
+      SUM(CASE WHEN score = 180 THEN 1 ELSE 0 END) AS count_180
+      FROM highscores
+      WHERE (duel_id IS NULL OR duel_id = 0) AND score BETWEEN 100 AND 180
+        AND kind IN (${SCORE_HIGHSCORE_KINDS})
+      GROUP BY player, profile_id, game_mode`;
     if (this.isSQLite()) return this.sqlite.all(query);
     if (this.isPostgres()) return (await this.pg.query(query)).rows;
     return (await this.my.query(query))[0];

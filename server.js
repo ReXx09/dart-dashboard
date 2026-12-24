@@ -4727,11 +4727,19 @@ app.get('/api/highscores/overview', async (_req, res) => {
     const profiles = await dataStore.getProfiles();
     const profileIdsByName = new Map(profiles.map(profile => [String(profile.name || '').trim().toLowerCase(), Number(profile.id)]));
     const profilesById = new Map(profiles.map(profile => [Number(profile.id), profile]));
+    const uniqueProfileIdsByName = new Map();
+    for (const profile of profiles) {
+      const name = String(profile.name || '').trim().toLowerCase();
+      if (!name) continue;
+      if (!uniqueProfileIdsByName.has(name)) uniqueProfileIdsByName.set(name, Number(profile.id));
+      else uniqueProfileIdsByName.set(name, null);
+    }
 
     const grouped = new Map();
-    const [duels, historicalScores, tournamentWinners] = await Promise.all([
+    const [duels, historicalScores, unassignedScores, tournamentWinners] = await Promise.all([
       dataStore.listFinishedDuelsForStats(),
       dataStore.getLegacyScoreThresholdCounts(),
+      dataStore.getUnassignedScoreThresholdCounts(),
       dataStore.getFinishedTournamentWinners()
     ]);
     const historicalScoresByPlayer = new Map(historicalScores.map(row => [Number(row.duel_id) + ':' + Number(row.player_slot), row]));
@@ -4819,6 +4827,17 @@ app.get('/api/highscores/overview', async (_req, res) => {
           }
         }
       }
+    }
+    for (const score of unassignedScores) {
+      const name = String(score.player || '').trim();
+      const storedProfileId = Number(score.profile_id || 0);
+      const profileId = resolvePlayerIdentity({ profileId: profilesById.has(storedProfileId) ? storedProfileId : null, name }, uniqueProfileIdsByName);
+      const entry = getGroup('unassigned', String(score.game_mode || 'unbekannt'), profileId, name);
+      for (const [field, column] of [
+        ['count100Plus', 'count_100plus'], ['count120Plus', 'count_120plus'],
+        ['count140Plus', 'count_140plus'], ['count160Plus', 'count_160plus'],
+        ['count171Plus', 'count_171plus'], ['count180', 'count_180']
+      ]) entry[field] += Number(score[column] || 0);
     }
     for (const winner of tournamentWinners) {
       const name = String(winner.player_name || '').trim();
@@ -4991,7 +5010,7 @@ app.get('/api/highscores/overview', async (_req, res) => {
       });
     });
     const profileStats = totalEntries.filter(entry => profilesById.has(Number(entry.profileId)));
-    const overviewEntries = totalEntries.filter(entry => entry.gamesPlayed > 0 || entry.tournamentWins > 0).concat(groupedEntries, categoryEntries, modeEntries);
+    const overviewEntries = totalEntries.filter(entry => entry.gamesPlayed > 0 || entry.tournamentWins > 0 || entry.count100Plus > 0).concat(groupedEntries, categoryEntries, modeEntries);
     const ranked = (field, predicate = value => value > 0) => overviewEntries
       .filter(entry => predicate(entry[field], entry))
       .sort((a, b) => b[field] - a[field]);

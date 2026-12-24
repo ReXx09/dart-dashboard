@@ -378,7 +378,7 @@ test('Profilstatistik, Verlauf und Segmente bleiben getrennt, wenn ein anderes P
 
 test('Übersicht zählt Score-Schwellen und Siege nach Profil, Modus und Kategorie', async () => {
     await withApp(async call => {
-      const [annaId, benId] = await dataStore.saveProfiles([{ name: 'Anna' }, { name: 'Ben' }]);
+      const [annaId, benId, eveId] = await dataStore.saveProfiles([{ name: 'Anna' }, { name: 'Ben' }, { name: 'Eve' }]);
       const start = Date.now() - 60000;
       const players = [{ slot: 1, name: 'Anna', profileId: annaId }, { slot: 2, name: 'Ben', profileId: benId }];
       const duel = await dataStore.createDuel({ mode: '501', matchType: 'direct', players, startedAt: start });
@@ -420,13 +420,23 @@ test('Übersicht zählt Score-Schwellen und Siege nach Profil, Modus und Kategor
       await finishMatch(final.nextDuel, final.nextMatch.id, 1);
       await dataStore.createTournament({ mode: '301', players });
       await dataStore.savePlayers([{ slot: 1, name: 'Ben', profileId: benId }, { slot: 2, name: 'Anna', profileId: annaId }]);
+      for (const [score, kind] of [[100, '100+'], [120, '100+'], [140, '140+'], [160, '160er'], [171, '171er'], [180, '180er']]) {
+        await dataStore.addHighscore({ player: 'Anna', profileId: score === 100 ? annaId : null, score, kind, gameMode: '501' });
+      }
+      await dataStore.addHighscore({ player: 'Anna', score: 160, kind: 'manual' });
+      await dataStore.addHighscore({ player: 'Anna', score: 160, kind: 'checkout' });
+      await dataStore.addHighscore({ player: 'Eve', profileId: eveId, score: 120, kind: '100+', gameMode: '501' });
 
       const response = await call('GET', '/api/highscores/overview');
       assert.equal(response.status, 200, JSON.stringify(response.body));
       const metrics = response.body.metrics;
       const value = (metric, mode, category, profileId = annaId) =>
         (metrics[metric].find(entry => entry.profileId === profileId && entry.mode === mode && entry.category === category) || {})[metric] || 0;
-      assert.deepEqual(['count100Plus', 'count120Plus', 'count140Plus', 'count160Plus', 'count180'].map(metric => value(metric, 'gesamt', 'all')), [6, 6, 3, 3, 2]);
+      assert.deepEqual(['count100Plus', 'count120Plus', 'count140Plus', 'count160Plus', 'count180'].map(metric => value(metric, 'gesamt', 'all')), [12, 11, 7, 6, 3]);
+      assert.deepEqual(['count100Plus', 'count120Plus', 'count140Plus', 'count160Plus', 'count180'].map(metric => value(metric, '501', 'unassigned')), [6, 5, 4, 3, 1]);
+      assert.equal(value('count171Plus', 'gesamt', 'unassigned'), 2);
+      assert.equal(value('count120Plus', 'gesamt', 'all', eveId), 1);
+      assert.ok(response.body.categories.includes('unassigned'));
       assert.deepEqual(['duelWins', 'groupWins', 'tournamentWins'].map(metric => value(metric, 'gesamt', 'all')), [1, 1, 1]);
       assert.equal(value('count120Plus', 'gesamt', 'duel'), 5);
       assert.equal(value('count120Plus', '301', 'all'), 1);
@@ -436,6 +446,20 @@ test('Übersicht zählt Score-Schwellen und Siege nach Profil, Modus und Kategor
       assert.equal(value('tournamentWins', '301', 'tournament'), 1);
       assert.equal(value('tournamentWins', 'gesamt', 'all', benId), 0);
       assert.equal(metrics.count120Plus.filter(entry => entry.mode === '301' && entry.category === 'all' && entry.profileId === annaId).length, 1);
+  });
+});
+
+test('Unzugeordnete Scores mit mehrdeutigem Namen werden keinem Profil zugeschlagen', async () => {
+  await withApp(async call => {
+    const [first, second] = await dataStore.saveProfiles([{ name: 'Sam' }, { name: 'Sam', allowDuplicateName: true }]);
+    await dataStore.addHighscore({ player: 'Sam', score: 160, kind: '160er' });
+    await dataStore.addHighscore({ player: 'Sam', profileId: second, score: 120, kind: '100+' });
+    const response = await call('GET', '/api/highscores/overview');
+    assert.equal(response.status, 200);
+    const rows = response.body.metrics.count120Plus.filter(row => row.mode === 'gesamt' && row.category === 'all');
+    assert.equal(rows.find(row => row.profileId === 'legacy:sam').count120Plus, 1);
+    assert.equal(rows.find(row => row.profileId === second).count120Plus, 1);
+    assert.equal(rows.some(row => row.profileId === first), false);
   });
 });
 
