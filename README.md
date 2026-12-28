@@ -21,6 +21,8 @@ Die folgenden Ansichten sind statische Screenshots und benötigen keinen laufend
 - Admin-Bereich mit System-, Backup- und Arduino-Status
 - REST-APIs für Live-Daten, Spieler, Highscores und Hardwarestatus
 
+Beim Cricket bringt eine bereits geschlossene Zahl weitere Punkte, solange mindestens ein Gegenspieler diese Zahl noch nicht geschlossen hat. Sind alle Gegenspieler dort geschlossen, gibt es für weitere Treffer keine Punkte.
+
 ## Schnellstart mit Docker
 
 Der Assistent installiert fehlende Docker-/Compose-Komponenten, fragt die Dashboard-Ports ab, erkennt ein angeschlossenes Arduino-USB-Gerät und richtet eine Admin-PIN ein. Den Arduino nach Möglichkeit vor dem Start per USB anschließen. Ohne Arduino kann das Dashboard trotzdem gestartet und der Assistent nach dem Anschließen erneut ausgeführt werden.

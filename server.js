@@ -26,7 +26,8 @@ const {
 const {
   defaultPlayerCricketState,
   applyCricketHit,
-  checkCricketWin
+  checkCricketWin,
+  cricketThrowDetails
 } = require('./modes/cricket');
 
 const DEFAULT_STATS_SEASON = String(process.env.DART_SEASON || '2026');
@@ -4215,11 +4216,27 @@ app.post('/api/live/throw', async (req, res) => {
     let bust = false;
     let eliminationAction = null;
     let cricketPointsAwarded = 0;
+    let cricketDetails = null;
     if (isCricket) {
-      const dartNumber = Number(req.body?.number || points);
-      const multiplier = Number(req.body?.multiplier || 1);
-      if ([15,16,17,18,19,20,25].includes(dartNumber)) {
-        cricketPointsAwarded = applyCricketHit(player, state.players, dartNumber, multiplier);
+      if (req.body?.number != null || req.body?.segment) {
+        const number = Number(req.body?.number);
+        const inferredMultiplier = number > 0 && Number.isInteger(points / number) ? points / number : undefined;
+        cricketDetails = cricketThrowDetails({
+          number: req.body?.number,
+          multiplier: req.body?.multiplier ?? (req.body?.number != null ? inferredMultiplier : undefined),
+          segment: req.body?.segment
+        });
+      } else {
+        for (const number of getCricketNumbersForMode(mode)) {
+          const hitCount = points / number;
+          if (Number.isInteger(hitCount) && hitCount >= 1 && hitCount <= (number === 25 ? 2 : 3)) {
+            cricketDetails = { number, hitCount };
+            break;
+          }
+        }
+      }
+      if (cricketDetails) {
+        cricketPointsAwarded = applyCricketHit(player, state.players, cricketDetails.number, cricketDetails.hitCount);
       }
     } else {
       if (isElimination) {
@@ -4240,18 +4257,16 @@ app.post('/api/live/throw', async (req, res) => {
     player.currentRoundPoints.push(points);
 
     if (!Array.isArray(player.throws)) player.throws = [];
-    const throwSegment = incomingSegment;
+    const throwSegment = cricketDetails
+      ? (cricketDetails.number === 25 ? (cricketDetails.hitCount === 2 ? 'DBULL' : 'S25')
+        : `${cricketDetails.hitCount === 1 ? 'S' : cricketDetails.hitCount === 2 ? 'D' : 'T'}${cricketDetails.number}`)
+      : incomingSegment;
     const thrownAt = Date.now();
     const throwSource = typeof req.body?.source === 'string' && req.body.source.trim()
       ? req.body.source.trim()
       : 'manual';
-    const cricketNumber = isCricket ? Number(req.body?.number || pointsToCricketNumber(points)) : null;
-    const inferredMultiplier = incomingSegment && incomingSegment[0] === 'T' ? 3
-      : incomingSegment && incomingSegment[0] === 'D' ? 2
-        : incomingSegment === 'DBULL' ? 2 : 1;
-    const cricketMultiplier = isCricket ? Number(req.body?.multiplier || inferredMultiplier) : null;
     player.throws.push({ points, remaining: player.remaining, bust, elimination: Boolean(eliminationAction), ts: thrownAt, mode, segment: throwSegment, turnId: state.game.turnId || 1, source: throwSource,
-      ...(isCricket && [15, 16, 17, 18, 19, 20, 25].includes(cricketNumber) ? { number: cricketNumber, multiplier: cricketMultiplier, hitCount: cricketMultiplier } : {})
+      ...(cricketDetails ? { number: cricketDetails.number, multiplier: cricketDetails.hitCount, hitCount: cricketDetails.hitCount } : {})
     });
     player.average = calculateCurrentRoundAverage(player);
     state.game.currentThrow = (state.game.currentThrow || 0) + 1;

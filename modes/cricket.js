@@ -18,14 +18,15 @@ function applyCricketHit(player, allPlayers, number, hitCount) {
 
   const oldHits = Number(player.cricketHits[number] || 0);
   const newHits = oldHits + hitCount;
-  const opponentHasClosed = allPlayers.some(opponent =>
-    opponent.slot !== player.slot && opponent.cricketClosed && opponent.cricketClosed[number]
+  const opponents = allPlayers.filter(opponent => opponent.slot !== player.slot);
+  const allOpponentsClosed = opponents.length > 0 && opponents.every(opponent =>
+    opponent.cricketClosed && opponent.cricketClosed[number]
   );
 
   player.cricketHits[number] = newHits;
   if (newHits >= 3) player.cricketClosed[number] = true;
 
-  const newlyScoringHits = opponentHasClosed
+  const newlyScoringHits = allOpponentsClosed
     ? 0
     : Math.max(0, newHits - 3) - Math.max(0, oldHits - 3);
   const awardedPoints = newlyScoringHits * number;

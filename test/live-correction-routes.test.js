@@ -10,7 +10,7 @@ process.env.DB_SQLITE_FILE = sqliteFile;
 process.env.PLAYER_SWITCH_DELAY_MS = '300';
 process.env.SINGLE_PLAYER_SWITCH_DELAY_MS = '300';
 
-const { app, dataStore } = require('../server');
+const { app, dataStore, applyArduinoThrowFromMatrix } = require('../server');
 
 const wait = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 
@@ -52,6 +52,63 @@ const flow = state => ({
   turnId: state.game.turnId,
   throwRound: state.game.throwRound,
   status: state.game.status
+});
+
+test('Cricket wertet Matrix-Treffer bei drei Spielern bis alle geschlossen haben', async () => {
+  await withApp(async call => {
+    const started = await call('POST', '/api/duels/start', {
+      matchType: 'group', mode: 'cricket', playerSlots: [1, 2, 3], keepOrder: true
+    });
+    assert.equal(started.status, 200);
+    const hit = async code => {
+      const result = await applyArduinoThrowFromMatrix({ code });
+      assert.equal(result.ok, true, JSON.stringify(result));
+      await wait(5);
+    };
+    const next = async () => assert.equal((await call('POST', '/api/live/next-player')).status, 200);
+    await hit(320);
+    await next();
+    await hit(320);
+    await next();
+    await hit(119);
+    await next();
+    await hit(320);
+    let state = (await call('GET', '/api/live/state')).body;
+    assert.equal(state.players[0].cricketPoints, 60);
+    assert.equal(state.lastAction.cricketPointsAwarded, 60);
+    const corrected = await call('POST', '/api/live/correct-last', { cricketNumber: 20, cricketMultiplier: 2 });
+    assert.equal(corrected.status, 200, JSON.stringify(corrected.body));
+    assert.equal(corrected.body.players[0].cricketPoints, 40);
+    await next();
+    await next();
+    await hit(320);
+    await next();
+    await hit(120);
+    state = (await call('GET', '/api/live/state')).body;
+    assert.equal(state.players[0].cricketPoints, 40);
+    assert.equal(state.lastAction.cricketPointsAwarded, 0);
+  });
+});
+
+test('Cricket-Schnellwürfe werten und rekonstruieren die richtigen Segmente', async () => {
+  await withApp(async call => {
+    const started = await call('POST', '/api/duels/start', {
+      matchType: 'direct', mode: 'cricket', playerSlots: [1, 2], keepOrder: true
+    });
+    assert.equal(started.status, 200);
+    for (const points of [60, 20, 20]) {
+      const thrown = await call('POST', '/api/live/throw', { playerIndex: 0, points });
+      assert.equal(thrown.status, 200);
+    }
+    let state = (await call('GET', '/api/live/state')).body;
+    assert.equal(state.players[0].cricketPoints, 40);
+    assert.deepEqual(state.players[0].throws.map(dart => dart.segment), ['T20', 'S20', 'S20']);
+    const corrected = await call('POST', '/api/live/correct-last', { cricketNumber: 20, cricketMultiplier: 2 });
+    assert.equal(corrected.status, 200, JSON.stringify(corrected.body));
+    state = corrected.body;
+    assert.equal(state.players[0].cricketPoints, 60);
+    assert.equal(state.players[0].throws[2].segment, 'D20');
+  });
 });
 
 test('Wurfkorrektur über die Routen lässt Spielerwechsel, Countdown und Leg unberührt', async () => {

@@ -167,6 +167,24 @@ test('correctLatestThrow aktualisiert Wurf, Aufnahme und Restscore', () => {
   assert.equal(state.players[0].turnScoreRecorded, false);
 });
 
+test('Korrektur berechnet den Best-Turn aus der vollständigen Aufnahme neu', () => {
+  const state = createState();
+  state.players[0].throws = [
+    { points: 60, remaining: 441, bust: false, segment: 'T20', source: 'manual', ts: 100, turnId: 1 },
+    { points: 60, remaining: 381, bust: false, segment: 'T20', source: 'manual', ts: 110, turnId: 1 },
+    { points: 60, remaining: 321, bust: false, segment: 'T20', source: 'manual', ts: 120, turnId: 1 }
+  ];
+  state.players[0].remaining = 321;
+  state.players[0].totalScored = 180;
+  state.players[0].currentRoundPoints = [60, 60, 60];
+
+  correctLatestThrow(state, -20, x01Context());
+
+  assert.equal(state.players[0].bestTurn, 160);
+  assert.equal(state.players[0].totalScored, 160);
+  assert.deepEqual(state.players[0].currentRoundPoints, [60, 60, 40]);
+});
+
 test('correctLatestThrow ersetzt den zuletzt erzeugten Fehlwurf statt den vorherigen Dart', () => {
   const state = createState();
   state.players[0].currentRoundPoints = [20, 60, 0];
