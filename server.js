@@ -27,6 +27,7 @@ const {
   defaultPlayerCricketState,
   applyCricketHit,
   checkCricketWin,
+  cricketRoundWinner,
   cricketThrowDetails
 } = require('./modes/cricket');
 
@@ -1876,6 +1877,32 @@ function cancelScheduledAutoAdvance() {
   autoAdvanceTimer = null;
 }
 
+function finishCricketLeg(state, winner, source, generation) {
+  winner.legs = Number(winner.legs || 0) + 1;
+  state.game.status = 'leg-finished';
+  state.lastAction.cricketWin = true;
+  state.lastAction.winner = winner.name;
+  state.lastAction.winnerSlot = winner.slot;
+  queueLiveDetailWrite(
+    () => addHighscore(winner.name, winner.cricketPoints || 0, {
+      kind: 'cricket', legWin: true, source, gameMode: state.game.mode,
+      duelId: state.game.duelId, playerSlot: winner.slot
+    }),
+    'Leg-Highscore'
+  );
+  queueCompletedLegStats(state, winner, generation);
+}
+
+function finishCricketRound(state, source, generation = liveLifecycleGeneration) {
+  if (state.game.mode !== 'cricket' || !isLiveGameRunning(state)) return false;
+  const nextIndex = (state.game.activePlayer + 1) % state.players.length;
+  if (!isRoundBoundary(state, nextIndex)) return false;
+  const winner = cricketRoundWinner(state.players, state.game.throwRound);
+  if (!winner) return false;
+  finishCricketLeg(state, winner, source, generation);
+  return true;
+}
+
 function finishEliminationIfComplete(state) {
   if (!state || state.game.status === 'leg-finished' || state.game.mode !== 'elimination' || !checkEliminationWin(state)) return false;
   const winner = getEliminationWinner(state);
@@ -1980,8 +2007,9 @@ async function advanceAfterBust(state, player, source) {
   scheduleAutoAdvance(state, source, delayMs);
 }
 
-async function advanceAfterThreeThrows(state, player, source) {
+async function advanceAfterThreeThrows(state, player, source, generation) {
   if (state.game.status === 'leg-finished' || state.game.currentThrow < 3) return;
+  if (finishCricketRound(state, source, generation)) return;
   const playersInLeg = Array.isArray(state.players) ? state.players.length : 0;
   const isSinglePlayerLeg = playersInLeg <= 1;
   const delayMs = isSinglePlayerLeg
@@ -2125,16 +2153,7 @@ async function applyArduinoThrowFromChannel(channel, evt = {}, generation = live
     );
     queueCompletedLegStats(state, player, generation);
   } else if (isCricket && checkCricketWin(player, state.players)) {
-    player.legs = Math.max(0, Number(player.legs || 0)) + 1;
-    state.game.status = 'leg-finished';
-    state.lastAction.cricketWin = true;
-    state.lastAction.winner = player.name;
-    state.lastAction.winnerSlot = player.slot;
-    queueLiveDetailWrite(
-      () => addHighscore(player.name, player.cricketPoints || 0, { kind: 'cricket', legWin: true, source: 'arduino', gameMode: mode, duelId: state.game.duelId, playerSlot: player.slot }),
-      'Leg-Highscore'
-    );
-    queueCompletedLegStats(state, player, generation);
+    finishCricketLeg(state, player, 'arduino', generation);
   } else if (isElimination && checkEliminationWin(state)) {
     const winner = getEliminationWinner(state);
     if (winner) {
@@ -2156,7 +2175,7 @@ async function applyArduinoThrowFromChannel(channel, evt = {}, generation = live
   if (bust && state.game.status !== 'leg-finished') {
     await advanceAfterBust(state, player, 'arduino');
   } else if (state.game.status !== 'leg-finished' && state.game.currentThrow >= 3) {
-    await advanceAfterThreeThrows(state, player, 'arduino');
+    await advanceAfterThreeThrows(state, player, 'arduino', generation);
   }
 
   if (!isLiveLifecycleCurrent(generation)) return { ok: false, reason: 'stale-lifecycle' };
@@ -2218,7 +2237,7 @@ async function applyArduinoMiss(evt = {}, reason = 'timeout', generation = liveL
   await addTurnScoreHighscoreIfNeeded(player, state, 'arduino-miss');
 
   if (state.game.currentThrow >= 3) {
-    await advanceAfterThreeThrows(state, player, 'arduino-miss');
+    await advanceAfterThreeThrows(state, player, 'arduino-miss', generation);
   }
 
   if (!isLiveLifecycleCurrent(generation)) return { ok: false, reason: 'stale-lifecycle' };
@@ -2488,16 +2507,7 @@ async function applyArduinoThrowFromMatrix(hit, generation = liveLifecycleGenera
     );
     queueCompletedLegStats(state, player, generation);
   } else if (isCricket && checkCricketWin(player, state.players)) {
-    player.legs = Math.max(0, Number(player.legs || 0)) + 1;
-    state.game.status = 'leg-finished';
-    state.lastAction.cricketWin = true;
-    state.lastAction.winner = player.name;
-    state.lastAction.winnerSlot = player.slot;
-    queueLiveDetailWrite(
-      () => addHighscore(player.name, player.cricketPoints || 0, { kind: 'cricket', legWin: true, source: 'arduino-matrix', gameMode: mode, duelId: state.game.duelId, playerSlot: player.slot }),
-      'Leg-Highscore'
-    );
-    queueCompletedLegStats(state, player, generation);
+    finishCricketLeg(state, player, 'arduino-matrix', generation);
   } else if (isElimination && checkEliminationWin(state)) {
     const winner = getEliminationWinner(state);
     if (winner) {
@@ -2519,7 +2529,7 @@ async function applyArduinoThrowFromMatrix(hit, generation = liveLifecycleGenera
   if (bust && state.game.status !== 'leg-finished') {
     await advanceAfterBust(state, player, 'arduino-matrix');
   } else if (state.game.status !== 'leg-finished' && state.game.currentThrow >= 3) {
-    await advanceAfterThreeThrows(state, player, 'arduino-matrix');
+    await advanceAfterThreeThrows(state, player, 'arduino-matrix', generation);
   }
 
   if (!isLiveLifecycleCurrent(generation)) return { ok: false, reason: 'stale-lifecycle' };
@@ -2616,6 +2626,12 @@ function parseArduinoLine(line) {
         if (!isLiveLifecycleCurrent(taskGeneration)) return null;
         if (!Array.isArray(state.players) || state.players.length === 0) return;
       if (!isLiveGameRunning(state)) return;
+        if (finishCricketRound(state, 'player-switch-btn', taskGeneration)) {
+          cancelScheduledAutoAdvance();
+          const saved = await saveLiveState(state);
+          broadcastLiveState(saved);
+          return;
+        }
         const nextIdx = (state.game.activePlayer + 1) % state.players.length;
         state.game.activePlayer = nextIdx;
         state.game.currentThrow = 0;
@@ -4296,16 +4312,7 @@ app.post('/api/live/throw', async (req, res) => {
       );
       queueCompletedLegStats(state, player, generation);
     } else if (isCricket && checkCricketWin(player, state.players)) {
-      player.legs += 1;
-      state.game.status = 'leg-finished';
-      state.lastAction.cricketWin = true;
-      state.lastAction.winner = player.name;
-      state.lastAction.winnerSlot = player.slot;
-      queueLiveDetailWrite(
-        () => addHighscore(player.name, player.cricketPoints || 0, { kind: 'cricket', legWin: true, gameMode: mode, duelId: state.game.duelId, playerSlot: player.slot }),
-        'Leg-Highscore'
-      );
-      queueCompletedLegStats(state, player, generation);
+      finishCricketLeg(state, player, 'manual', generation);
     } else if (isElimination && checkEliminationWin(state)) {
       const winner = getEliminationWinner(state);
       if (winner) {
@@ -4327,7 +4334,7 @@ app.post('/api/live/throw', async (req, res) => {
     if (bust && state.game.status !== 'leg-finished') {
       await advanceAfterBust(state, player, 'manual');
     } else if (state.game.status !== 'leg-finished' && state.game.currentThrow >= 3) {
-      await advanceAfterThreeThrows(state, player, 'manual');
+      await advanceAfterThreeThrows(state, player, 'manual', generation);
     }
 
     if (!isLiveLifecycleCurrent(generation)) return res.status(409).json({ error: 'Das Spiel wurde inzwischen neu gestartet.' });
@@ -4381,6 +4388,11 @@ app.post('/api/live/next-player', async (req, res) => {
           turnId: state.game.turnId || 1
         });
       }
+    }
+    if (finishCricketRound(state, 'next-player')) {
+      const saved = await saveLiveState(state);
+      broadcastLiveState(saved);
+      return res.json(saved);
     }
     const nextIndex = (state.game.activePlayer + 1) % state.players.length;
     state.game.activePlayer = nextIndex;
@@ -4474,16 +4486,7 @@ function finishLegAfterCorrection(state, correction, modeDef, generation) {
   }
 
   if (modeDef.type === 'cricket') {
-    player.legs = Math.max(0, Number(player.legs || 0)) + 1;
-    state.game.status = 'leg-finished';
-    state.lastAction.cricketWin = true;
-    state.lastAction.winner = player.name;
-    state.lastAction.winnerSlot = player.slot;
-    queueLiveDetailWrite(
-      () => addHighscore(player.name, player.cricketPoints || 0, { kind: 'cricket', legWin: true, source: 'correction', gameMode: mode, duelId: state.game.duelId, playerSlot: player.slot }),
-      'Leg-Highscore'
-    );
-    queueCompletedLegStats(state, player, generation);
+    finishCricketLeg(state, player, 'correction', generation);
     return;
   }
 
@@ -4542,6 +4545,9 @@ app.post('/api/live/correct-last', async (req, res) => {
     if (correction.error) return res.status(400).json({ error: correction.error });
 
     if (correction.legFinished) finishLegAfterCorrection(state, correction, modeDef, generation);
+    else if (modeDef.type === 'cricket' && state.game.currentThrow === 3) {
+      finishCricketRound(state, 'correction', generation);
+    }
 
     const throwData = correction.throwData;
     const correctedPlayer = correction.player;

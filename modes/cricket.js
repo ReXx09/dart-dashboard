@@ -35,6 +35,14 @@ function applyCricketHit(player, allPlayers, number, hitCount) {
   return awardedPoints;
 }
 
+function cricketRoundWinner(players, completedRound) {
+  if (completedRound < 25 || !players.length) return null;
+  const highest = Math.max(...players.map(calculateCricketPoints));
+  const leaders = players.filter(player => calculateCricketPoints(player) === highest);
+  // Bei Gleichstand erst nach einer weiteren vollständigen Runde entscheiden.
+  return leaders.length === 1 ? leaders[0] : null;
+}
+
 function checkCricketWin(player, allPlayers) {
   if (!player.cricketClosed) return false;
 
@@ -116,6 +124,7 @@ module.exports = {
   calculateCricketPoints,
   applyCricketHit,
   checkCricketWin,
+  cricketRoundWinner,
   cricketThrowDetails,
   rebuildCricketState
 };

@@ -54,6 +54,86 @@ const flow = state => ({
   status: state.game.status
 });
 
+async function startCricketRound25(call, { tied = false } = {}) {
+  const start = await call('POST', '/api/duels/start', {
+    matchType: 'group', mode: 'cricket', playerSlots: [1, 2], keepOrder: true
+  });
+  assert.equal(start.status, 200);
+  const next = async () => {
+    const result = await call('POST', '/api/live/next-player');
+    assert.equal(result.status, 200);
+    return result.body;
+  };
+  const hit = async (slot, number, multiplier) => {
+    const result = await call('POST', '/api/live/throw', { playerSlot: slot, number, multiplier, points: number * multiplier });
+    assert.equal(result.status, 200);
+    return result.body;
+  };
+  await hit(1, 20, 3);
+  if (!tied) await hit(1, 20, 1);
+  for (let turn = 0; turn < 48; turn++) await next();
+  const state = await next();
+  assert.equal(state.game.throwRound, 25);
+  assert.equal(state.game.status, 'running');
+  assert.equal(state.players[state.game.activePlayer].slot, 2);
+  return { next, hit };
+}
+
+test('Cricket: Nach Runde 25 gewinnt der Führende auch bei vorzeitigem Spielerwechsel', async () => {
+  await withApp(async call => {
+    const { next } = await startCricketRound25(call);
+    const state = await next();
+    assert.equal(state.game.status, 'leg-finished');
+    assert.equal(state.game.throwRound, 25);
+    assert.equal(state.lastAction.winnerSlot, 1);
+    assert.equal(state.players[0].legs, 1);
+    assert.equal((await call('POST', '/api/live/next-player')).status, 400);
+  });
+});
+
+test('Cricket: Der letzte Matrixwurf der 25. Runde kann die Führung wechseln', async () => {
+  await withApp(async call => {
+    const { hit } = await startCricketRound25(call);
+    await hit(2, 19, 3);
+    await hit(2, 19, 1);
+    const result = await applyArduinoThrowFromMatrix({ code: 119 });
+    assert.equal(result.ok, true);
+    const state = (await call('GET', '/api/live/state')).body;
+    assert.equal(state.game.status, 'leg-finished');
+    assert.equal(state.game.throwRound, 25);
+    assert.equal(state.lastAction.winnerSlot, 2);
+    assert.equal(state.players[1].cricketPoints, 38);
+  });
+});
+
+test('Cricket: Ein Fehlwurf als letzter Dart entscheidet nach Punkten für den anderen Spieler', async () => {
+  await withApp(async call => {
+    const { hit } = await startCricketRound25(call);
+    await hit(2, 19, 3);
+    await hit(2, 19, 1);
+    const result = await call('POST', '/api/live/throw', { playerSlot: 2, points: 0 });
+    assert.equal(result.status, 200);
+    assert.equal(result.body.game.status, 'leg-finished');
+    assert.equal(result.body.lastAction.winnerSlot, 1);
+    assert.equal(result.body.players[1].cricketPoints, 19);
+  });
+});
+
+test('Cricket: Bei Gleichstand bekommen beide Spieler eine volle Zusatzrunde', async () => {
+  await withApp(async call => {
+    const { next, hit } = await startCricketRound25(call, { tied: true });
+    const tied = await next();
+    assert.equal(tied.game.throwRound, 26);
+    assert.equal(tied.game.status, 'running');
+    await hit(1, 19, 3);
+    await hit(1, 19, 1);
+    assert.equal((await next()).game.status, 'running');
+    const finished = await next();
+    assert.equal(finished.lastAction.winnerSlot, 1);
+    assert.equal(finished.game.status, 'leg-finished');
+  });
+});
+
 test('Cricket wertet Matrix-Treffer bei drei Spielern bis alle geschlossen haben', async () => {
   await withApp(async call => {
     const started = await call('POST', '/api/duels/start', {
