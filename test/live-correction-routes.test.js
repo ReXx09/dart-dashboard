@@ -686,7 +686,8 @@ test('Shanghai: seven full rounds, wrong fields and shared win', async () => {
 });
 
 test('Shanghai: hints, bull, and turn boundaries', () => {
-  const shanghai = require('../public/shanghai');
+  const shanghai = require('../modes/shanghai');
+  const board = require('../modes/shanghai/live');
   const player = { throws: [], totalScored: 0 };
   const game = { activePlayer: 0, currentThrow: 0, throwRound: 1 };
   const state = { game, players: [player] };
@@ -701,7 +702,7 @@ test('Shanghai: hints, bull, and turn boundaries', () => {
   hit('S3', 1);
   hit('T4', 2);
   hit('S5', 2);
-  assert.equal(shanghai.hint(player, game), 'D6');
+  assert.equal(board.hint(player, game), 'D6');
   hit('T6', 2);
   assert.equal(shanghai.winners(state, false), null);
   for (let n = 7; n <= 20; n++) hit('S' + n, Math.ceil(n / 3));
@@ -716,7 +717,7 @@ test('Shanghai: hints, bull, and turn boundaries', () => {
 
 test('Shanghai: Startdialog mit Gast, Profil und Slot, Spielerwechsel und neues Leg', async () => {
   await withApp(async call => {
-    const Shanghai = require('../public/shanghai');
+    const Shanghai = require('../modes/shanghai/live');
     const [profileId] = await dataStore.saveProfiles([{ name: 'Dana', color: '#123456' }]);
     const start = await call('POST', '/api/duels/start', {
       mode: 'shanghai', matchType: 'group', bestOf: 3, keepOrder: true,

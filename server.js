@@ -1897,7 +1897,7 @@ function cancelScheduledAutoAdvance() {
   autoAdvanceTimer = null;
 }
 
-const Shanghai = require('./public/shanghai');
+const Shanghai = require('./modes/shanghai');
 
 function finishShanghai(state, boundary, source, generation = liveLifecycleGeneration) {
   if (state.game.mode !== 'shanghai' || !isLiveGameRunning(state)) return false;
@@ -3426,6 +3426,15 @@ async function addHighscore(playerName, score, meta = {}) {
 // ──────────────────────────────────────────────
 // Static Files
 // ──────────────────────────────────────────────
+function serveShanghaiBoard(router) {
+  for (const file of ['progress.js', 'live.js']) {
+    router.get('/modes/shanghai/' + file, (_req, res) => {
+      res.sendFile(path.join(__dirname, 'modes', 'shanghai', file));
+    });
+  }
+}
+
+serveShanghaiBoard(app);
 app.use(express.static(path.join(__dirname, 'public'), {
   setHeaders(res, filePath) {
     if (filePath.endsWith('.html')) res.setHeader('Cache-Control', 'no-store');
@@ -5613,9 +5622,7 @@ function createFireTvServer() {
 
   fireTvApp.use('/icons', express.static(path.join(__dirname, 'public', 'icons')));
   fireTvApp.use('/sounds', express.static(path.join(__dirname, 'public', 'sounds')));
-  fireTvApp.get('/shanghai.js', (_req, res) => {
-    res.sendFile(path.join(__dirname, 'public', 'shanghai.js'));
-  });
+  serveShanghaiBoard(fireTvApp);
   fireTvApp.get('/daily-highscore-display.js', (_req, res) => {
     res.sendFile(path.join(__dirname, 'public', 'daily-highscore-display.js'));
   });
