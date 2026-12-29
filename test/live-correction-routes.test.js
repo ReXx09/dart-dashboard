@@ -633,3 +633,118 @@ test('Live gespielte Aufnahmen werden nach Leg-Ende vollständig in den neuen Sc
     assert.deepEqual([alice.count100Plus, alice.count120Plus, alice.count140Plus, alice.count160Plus], [2, 2, 2, 1]);
   });
 });
+
+test('Shanghai: matrix, undo, independent targets and immediate win', async () => {
+  await withApp(async call => {
+    const start = await call('POST', '/api/live/start', { mode: 'shanghai', playerSlots: [1, 2] });
+    assert.equal(start.body.game.mode, 'shanghai');
+    const dart = async code => {
+      const result = await applyArduinoThrowFromMatrix({ code });
+      assert.equal(result.ok, true, JSON.stringify(result));
+      return (await call('GET', '/api/live/state')).body;
+    };
+    const first = start.body.game.activePlayer;
+    const second = 1 - first;
+    assert.equal((await dart(102)).players[first].totalScored, 0);
+    assert.equal((await dart(301)).players[first].totalScored, 3);
+    const undo = await call('POST', '/api/live/undo');
+    assert.equal(undo.status, 200);
+    assert.equal(undo.body.players[first].totalScored, 0);
+    await dart(101);
+    await dart(102);
+    await wait(450);
+    const next = await dart(301);
+    assert.equal(next.players[second].totalScored, 3);
+    assert.equal(next.players[first].totalScored, 3);
+    await dart(102);
+    const end = await dart(203);
+    assert.equal(end.game.status, 'leg-finished');
+    assert.equal(end.lastAction.winnerSlot, end.players[second].slot);
+    assert.equal(end.players[second].totalScored, 11);
+    assert.equal(end.lastAction.shanghaiResult, 'Shanghai');
+  });
+});
+
+test('Shanghai: seven full rounds, wrong fields and shared win', async () => {
+  await withApp(async call => {
+    const start = await call('POST', '/api/live/start', { mode: 'shanghai', playerSlots: [1, 2] });
+    let state = start.body;
+    for (let turn = 0; turn < 14; turn++) {
+      const result = await call('POST', '/api/live/throw', {
+        playerIndex: state.game.activePlayer, points: turn < 2 ? 2 : 1, segment: turn < 2 ? 'D1' : 'S1'
+      });
+      assert.equal(result.status, 200, JSON.stringify(result.body));
+      assert.equal(result.body.players[state.game.activePlayer].totalScored, 2);
+      const next = await call('POST', '/api/live/next-player');
+      assert.equal(next.status, 200);
+      state = next.body;
+      assert.equal(state.game.status === 'leg-finished', turn === 13);
+    }
+    assert.equal(state.game.throwRound, 7);
+    assert.deepEqual(state.lastAction.winnerSlots.sort(), [1, 2]);
+  });
+});
+
+test('Shanghai: hints, bull, and turn boundaries', () => {
+  const shanghai = require('../public/shanghai');
+  const player = { throws: [], totalScored: 0 };
+  const game = { activePlayer: 0, currentThrow: 0, throwRound: 1 };
+  const state = { game, players: [player] };
+  const hit = (segment, turnId) => {
+    const points = shanghai.score(player, segment);
+    player.throws.push({ segment, points, turnId });
+    game.currentThrow = (game.currentThrow % 3) + 1;
+    player.totalScored += points;
+  };
+  hit('S1', 1);
+  hit('S2', 1);
+  hit('S3', 1);
+  hit('T4', 2);
+  hit('S5', 2);
+  assert.equal(shanghai.hint(player, game), 'D6');
+  hit('T6', 2);
+  assert.equal(shanghai.winners(state, false), null);
+  for (let n = 7; n <= 20; n++) hit('S' + n, Math.ceil(n / 3));
+  assert.equal(shanghai.target(player), 'Bull');
+  assert.equal(shanghai.score(player, 'S25'), 25);
+  hit('DBULL', 7);
+  assert.equal(player.totalScored, 280);
+  assert.equal(shanghai.winners({ game: { ...game, throwRound: 7 }, players: [player] }, true).reason, 'Punktsieg');
+  assert.equal(shanghai.manualSegment({ number: 2, multiplier: 3 }, 6), 'T2');
+  assert.equal(shanghai.manualSegment({ segment: 'S6' }, 12), null);
+});
+
+test('Shanghai: Startdialog mit Gast, Profil und Slot, Spielerwechsel und neues Leg', async () => {
+  await withApp(async call => {
+    const Shanghai = require('../public/shanghai');
+    const [profileId] = await dataStore.saveProfiles([{ name: 'Dana', color: '#123456' }]);
+    const start = await call('POST', '/api/duels/start', {
+      mode: 'shanghai', matchType: 'group', bestOf: 3, keepOrder: true,
+      participants: [{ name: 'Gast Max' }, { profileId }, { slot: 2 }]
+    });
+    assert.equal(start.status, 200, JSON.stringify(start.body));
+    const { game, players } = start.body;
+    assert.equal(game.mode, 'shanghai');
+    assert.equal(game.matchType, 'group');
+    assert.equal(game.bestOf, 3);
+    assert.deepEqual(players.map(p => p.name), ['Gast Max', 'Dana', 'Bob']);
+    assert.equal(game.activePlayer, 0);
+    assert.deepEqual(players.map(Shanghai.target), [1, 1, 1]);
+
+    const dart = await call('POST', '/api/live/throw', { playerSlot: players[0].slot, points: 2, segment: 'D1' });
+    assert.equal(dart.status, 200);
+    await call('POST', '/api/live/next-player');
+    const state = (await call('GET', '/api/live/state')).body;
+    assert.equal(state.game.activePlayer, 1);
+    assert.deepEqual(Shanghai.nextPlayers(state.players, state.game.activePlayer).map(p => p.name), ['Bob', 'Gast Max']);
+    assert.deepEqual(state.players.map(Shanghai.target), [2, 1, 1]);
+    assert.deepEqual(state.players.map(p => p.totalScored), [2, 0, 0]);
+
+    const next = await call('POST', '/api/live/reset', { carryLegs: true });
+    assert.equal(next.body.game.mode, 'shanghai');
+    assert.equal(next.body.game.activePlayer, 1);
+    assert.equal(next.body.game.throwRound, 1);
+    assert.deepEqual(next.body.players.map(Shanghai.target), [1, 1, 1]);
+    assert.deepEqual(next.body.players.map(p => p.totalScored), [0, 0, 0]);
+  });
+});

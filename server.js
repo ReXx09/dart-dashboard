@@ -1577,12 +1577,12 @@ async function recordPlayerLegStats(player, state, options = {}) {
     const mode = state.game.mode || DEFAULT_MODE;
     const modeDef = GAME_MODES[mode] || GAME_MODES[DEFAULT_MODE];
     const isCricket = modeDef.type === 'cricket';
-    const checkout = isCricket || player.remaining !== 0
+    const checkout = modeDef.type !== 'x01' || player.remaining !== 0
       ? 0
       : Math.min(170, Number(player.lastCheckoutValue || 0));
     
     // Record leg in history
-    const won = player.remaining === 0 ? 1 : 0;
+    const won = state.game.mode === 'shanghai' ? Number(state.lastAction?.winnerSlots?.includes(player.slot)) : Number(player.remaining === 0);
     await dataStore.recordLegHistory(player.slot, legAvg, checkout, won, dartsThrawn, statsSeason, state.game?.duelId || null, mode);
 
     // Update player stats
@@ -1858,7 +1858,8 @@ async function recordDuelLegIfActive(state, winner) {
   await dataStore.recordDuelLeg({
     duelId,
     mode,
-    winnerSlot: winner.slot,
+    winnerSlot: mode === 'shanghai' && state.lastAction?.winnerSlots?.length > 1 ? null : winner.slot,
+    winnerSlots: mode === 'shanghai' ? state.lastAction?.winnerSlots : undefined,
     startedAt: startedAt || Date.now(),
     players,
     eliminationEvents: mode === 'elimination' ? (Array.isArray(state.eliminationEvents) ? state.eliminationEvents : []) : [],
@@ -1877,6 +1878,35 @@ function cancelScheduledAutoAdvance() {
   autoAdvanceTimer = null;
 }
 
+const Shanghai = require('./public/shanghai');
+
+function finishShanghai(state, boundary, source, generation = liveLifecycleGeneration) {
+  if (state.game.mode !== 'shanghai' || !isLiveGameRunning(state)) return false;
+  const result = Shanghai.winners(state, boundary);
+  if (!result) return false;
+
+  // A tournament bracket needs a single player to advance.
+  if (result.players.length > 1 && state.game.tournamentId) return false;
+  const slots = result.players.map(p => p.slot);
+  const names = result.players.map(p => p.name).join(' & ');
+  const reason = slots.length > 1 ? 'Geteilter Sieg' : result.reason;
+  state.game.status = 'leg-finished';
+  state.lastAction = {
+    ...state.lastAction, winner: names, winnerSlot: slots[0], winnerSlots: slots,
+    shanghaiResult: reason, autoAdvancePending: false
+  };
+  for (const player of result.players) {
+    player.legs = Number(player.legs || 0) + 1;
+    queueLiveDetailWrite(() => addHighscore(player.name, player.totalScored, {
+      kind: 'shanghai', legWin: true, source, gameMode: 'shanghai',
+      duelId: state.game.duelId, playerSlot: player.slot
+    }), 'Leg-Highscore');
+  }
+  const winner = result.players.reduce((best, p) => p.legs > best.legs ? p : best);
+  queueCompletedLegStats(state, winner, generation);
+  return true;
+}
+
 function finishCricketLeg(state, winner, source, generation) {
   winner.legs = Number(winner.legs || 0) + 1;
   state.game.status = 'leg-finished';
@@ -1893,7 +1923,11 @@ function finishCricketLeg(state, winner, source, generation) {
   queueCompletedLegStats(state, winner, generation);
 }
 
-function finishCricketRound(state, source, generation = liveLifecycleGeneration) {
+function finishRoundIfNeeded(state, source, generation = liveLifecycleGeneration) {
+  if (state.game.mode === 'shanghai') {
+    const next = (state.game.activePlayer + 1) % state.players.length;
+    return finishShanghai(state, isRoundBoundary(state, next), source, generation);
+  }
   if (state.game.mode !== 'cricket' || !isLiveGameRunning(state)) return false;
   const nextIndex = (state.game.activePlayer + 1) % state.players.length;
   if (!isRoundBoundary(state, nextIndex)) return false;
@@ -2009,7 +2043,7 @@ async function advanceAfterBust(state, player, source) {
 
 async function advanceAfterThreeThrows(state, player, source, generation) {
   if (state.game.status === 'leg-finished' || state.game.currentThrow < 3) return;
-  if (finishCricketRound(state, source, generation)) return;
+  if (finishRoundIfNeeded(state, source, generation)) return;
   const playersInLeg = Array.isArray(state.players) ? state.players.length : 0;
   const isSinglePlayerLeg = playersInLeg <= 1;
   const delayMs = isSinglePlayerLeg
@@ -2033,7 +2067,7 @@ async function advanceAfterThreeThrows(state, player, source, generation) {
 
 async function applyArduinoThrowFromChannel(channel, evt = {}, generation = liveLifecycleGeneration) {
   if (!isLiveLifecycleCurrent(generation)) return { ok: false, reason: 'stale-lifecycle' };
-  const value = dartValueFromChannel(channel);
+  let value = dartValueFromChannel(channel);
   if (value == null) return { ok: false, reason: 'unknown-channel', channel: formatChannel(channel) };
 
   const state = await getLiveState();
@@ -2051,8 +2085,10 @@ async function applyArduinoThrowFromChannel(channel, evt = {}, generation = live
   const isCricket = modeDef.type === 'cricket';
   const isElimination = modeDef.type === 'elimination';
   const checkoutRule = state.game.checkoutRule || DEFAULT_CHECKOUT_RULE;
+  const throwSegment = evt.segment || codeToSegment(evt.code) ||
+    (mode === 'shanghai' && value <= 20 ? (value ? 'S' + value : 'MISS') : pointsToSegment(value)) || 'MISS';
   const checkoutSegment = evt.segment || codeToSegment(evt.code) || null;
-  const checkoutAttempt = !isCricket && !isElimination && isCheckoutAttempt(player.remaining, checkoutRule);
+  const checkoutAttempt = modeDef.type === 'x01' && isCheckoutAttempt(player.remaining, checkoutRule);
   if (checkoutAttempt) {
     player.checkoutAttempts = Number(player.checkoutAttempts || 0) + 1;
     getCheckoutRuleStats(player, checkoutRule).attempts += 1;
@@ -2074,7 +2110,10 @@ async function applyArduinoThrowFromChannel(channel, evt = {}, generation = live
       cricketPointsAwarded = applyCricketHit(player, state.players, cricketNum, hitCount);
     }
   } else {
-    if (isElimination) {
+    if (mode === 'shanghai') {
+      value = Shanghai.score(player, throwSegment);
+      player.totalScored += value;
+    } else if (isElimination) {
       const eliminationThrow = applyEliminationThrow(state, player, value);
       bust = eliminationThrow.bust;
       eliminationAction = eliminationThrow.eliminationAction;
@@ -2095,7 +2134,6 @@ async function applyArduinoThrowFromChannel(channel, evt = {}, generation = live
   player.currentRoundPoints.push(value);
 
   if (!Array.isArray(player.throws)) player.throws = [];
-  const throwSegment = evt.segment || codeToSegment(evt.code) || pointsToSegment(value) || 'MISS';
   const thrownAt = Date.now();
   player.throws.push({
     points: value,
@@ -2136,7 +2174,7 @@ async function applyArduinoThrowFromChannel(channel, evt = {}, generation = live
   };
   if (eliminationAction) Object.assign(state.lastAction, eliminationAction);
 
-  if (!isCricket && !isElimination && player.remaining === 0) {
+  if (modeDef.type === 'x01' && player.remaining === 0) {
     player.lastCheckoutValue = getCheckoutValue(player, remainingBeforeThrow);
     player.checkoutSuccess = Number(player.checkoutSuccess || 0) + 1;
     const ruleStats = getCheckoutRuleStats(player, checkoutRule);
@@ -2385,7 +2423,7 @@ async function applyArduinoThrowFromMatrix(hit, generation = liveLifecycleGenera
   const hasCode = Number.isFinite(rawCode) && rawCode >= 0 && rawCode <= 999;
   const hasPoints = Number.isFinite(rawPoints) && rawPoints >= 0 && rawPoints <= 180;
   const decodedCodeValue = hasCode ? codeToPoints(rawCode) : null;
-  const value = decodedCodeValue !== null && (decodedCodeValue > 0 || rawCode === 0)
+  let value = decodedCodeValue !== null && (decodedCodeValue > 0 || rawCode === 0)
     ? decodedCodeValue
     : (hasPoints ? rawPoints : null);
   if (value === null) return { ok: false, reason: 'invalid-points', hit };
@@ -2405,9 +2443,9 @@ async function applyArduinoThrowFromMatrix(hit, generation = liveLifecycleGenera
   const isCricket = modeDef.type === 'cricket';
   const isElimination = modeDef.type === 'elimination';
   const checkoutRule = state.game.checkoutRule || DEFAULT_CHECKOUT_RULE;
-  const throwSegment = codeToSegment(hit.code) || pointsToSegment(value) || 'MISS';
+  const throwSegment = codeToSegment(hit.code) || (mode === 'shanghai' ? 'MISS' : pointsToSegment(value)) || 'MISS';
   const checkoutSegment = codeToSegment(hit.code) || pointsToSegment(value);
-  const checkoutAttempt = !isCricket && !isElimination && isCheckoutAttempt(player.remaining, checkoutRule);
+  const checkoutAttempt = modeDef.type === 'x01' && isCheckoutAttempt(player.remaining, checkoutRule);
   if (checkoutAttempt) {
     player.checkoutAttempts = Number(player.checkoutAttempts || 0) + 1;
     getCheckoutRuleStats(player, checkoutRule).attempts += 1;
@@ -2425,7 +2463,10 @@ async function applyArduinoThrowFromMatrix(hit, generation = liveLifecycleGenera
       cricketPointsAwarded = applyCricketHit(player, state.players, cricketNum, hitCount);
     }
   } else {
-    if (isElimination) {
+    if (mode === 'shanghai') {
+      value = Shanghai.score(player, throwSegment);
+      player.totalScored += value;
+    } else if (isElimination) {
       const eliminationThrow = applyEliminationThrow(state, player, value);
       bust = eliminationThrow.bust;
       eliminationAction = eliminationThrow.eliminationAction;
@@ -2490,7 +2531,7 @@ async function applyArduinoThrowFromMatrix(hit, generation = liveLifecycleGenera
   };
   if (eliminationAction) Object.assign(state.lastAction, eliminationAction);
 
-  if (!isCricket && !isElimination && player.remaining === 0) {
+  if (modeDef.type === 'x01' && player.remaining === 0) {
     player.lastCheckoutValue = getCheckoutValue(player, remainingBeforeThrow);
     player.checkoutSuccess = Number(player.checkoutSuccess || 0) + 1;
     const ruleStats = getCheckoutRuleStats(player, checkoutRule);
@@ -2626,7 +2667,7 @@ function parseArduinoLine(line) {
         if (!isLiveLifecycleCurrent(taskGeneration)) return null;
         if (!Array.isArray(state.players) || state.players.length === 0) return;
       if (!isLiveGameRunning(state)) return;
-        if (finishCricketRound(state, 'player-switch-btn', taskGeneration)) {
+        if (finishRoundIfNeeded(state, 'player-switch-btn', taskGeneration)) {
           cancelScheduledAutoAdvance();
           const saved = await saveLiveState(state);
           broadcastLiveState(saved);
@@ -3032,7 +3073,7 @@ function buildDuelHighscoreEventKey(duelId, legNumber, playerSlot, kind, score, 
 }
 
 async function addTurnScoreHighscoreIfNeeded(player, state, source = 'live') {
-  if (player.turnScoreRecorded) return;
+  if (state.game.mode === 'shanghai' || player.turnScoreRecorded) return;
   const turnHighscore = getTurnScoreHighscore(player);
   if (!turnHighscore) return;
   const { turnScore, kind } = turnHighscore;
@@ -4189,7 +4230,7 @@ app.post('/api/live/reset', async (req, res) => {
 app.post('/api/live/throw', async (req, res) => {
   const playerSlot = Number(req.body && req.body.playerSlot);
   const playerIndex = Number(req.body && req.body.playerIndex);
-  const points = Number(req.body && req.body.points);
+  let points = Number(req.body && req.body.points);
 
   let targetIndex = -1;
   if (Number.isInteger(playerSlot) && playerSlot > 0) {
@@ -4213,6 +4254,7 @@ app.post('/api/live/throw', async (req, res) => {
     }
     if (state.game.status === 'leg-finished') return res.status(400).json({ error: 'Spiel ist bereits beendet.' });
     if (!isLiveGameRunning(state)) return res.status(409).json({ error: 'Es läuft kein Spiel. Bitte zuerst eine Begegnung starten.' });
+    if (state.game.mode === 'shanghai' && state.lastAction?.autoAdvancePending) return res.status(409).json({ error: 'Spielerwechsel läuft.' });
     if (targetIndex < 0 || targetIndex >= state.players.length) return res.status(400).json({ error: 'Spieler nicht gefunden.' });
 
     const player = state.players[targetIndex];
@@ -4221,8 +4263,16 @@ app.post('/api/live/throw', async (req, res) => {
     const isCricket = modeDef.type === 'cricket';
     const isElimination = modeDef.type === 'elimination';
     const checkoutRule = state.game.checkoutRule || DEFAULT_CHECKOUT_RULE;
-    const incomingSegment = typeof req.body?.segment === 'string' ? req.body.segment.toUpperCase() : pointsToSegment(points);
-    const checkoutAttempt = !isCricket && !isElimination && isCheckoutAttempt(player.remaining, checkoutRule);
+    if (mode === 'shanghai' && (targetIndex !== state.game.activePlayer || state.game.currentThrow >= 3)) {
+      return res.status(409).json({ error: 'Dieser Spieler ist nicht am Wurf.' });
+    }
+    const incomingSegment = mode === 'shanghai'
+      ? Shanghai.manualSegment(req.body, points)
+      : typeof req.body?.segment === 'string' ? req.body.segment.toUpperCase() : pointsToSegment(points);
+    if (mode === 'shanghai' && !incomingSegment) {
+      return res.status(400).json({ error: 'Bitte ein passendes Dartsegment angeben.' });
+    }
+    const checkoutAttempt = modeDef.type === 'x01' && isCheckoutAttempt(player.remaining, checkoutRule);
     if (checkoutAttempt) {
       player.checkoutAttempts = Number(player.checkoutAttempts || 0) + 1;
       getCheckoutRuleStats(player, checkoutRule).attempts += 1;
@@ -4255,7 +4305,10 @@ app.post('/api/live/throw', async (req, res) => {
         cricketPointsAwarded = applyCricketHit(player, state.players, cricketDetails.number, cricketDetails.hitCount);
       }
     } else {
-      if (isElimination) {
+      if (mode === 'shanghai') {
+        points = Shanghai.score(player, incomingSegment);
+        player.totalScored += points;
+      } else if (isElimination) {
         const eliminationThrow = applyEliminationThrow(state, player, points);
         bust = eliminationThrow.bust;
         eliminationAction = eliminationThrow.eliminationAction;
@@ -4295,7 +4348,7 @@ app.post('/api/live/throw', async (req, res) => {
     };
     if (eliminationAction) Object.assign(state.lastAction, eliminationAction);
 
-    if (!isCricket && !isElimination && player.remaining === 0) {
+    if (modeDef.type === 'x01' && player.remaining === 0) {
       player.lastCheckoutValue = getCheckoutValue(player, remainingBeforeThrow);
       player.checkoutSuccess = Number(player.checkoutSuccess || 0) + 1;
       const ruleStats = getCheckoutRuleStats(player, checkoutRule);
@@ -4389,7 +4442,7 @@ app.post('/api/live/next-player', async (req, res) => {
         });
       }
     }
-    if (finishCricketRound(state, 'next-player')) {
+    if (finishRoundIfNeeded(state, 'next-player')) {
       const saved = await saveLiveState(state);
       broadcastLiveState(saved);
       return res.json(saved);
@@ -4532,6 +4585,9 @@ app.post('/api/live/correct-last', async (req, res) => {
     const duelId = Number(state.game.duelId || 0) > 0 ? Number(state.game.duelId) : null;
     const duel = duelId ? await dataStore.getDuel(duelId) : null;
     const legNumber = Number(duel?.total_legs || 0) + 1;
+    if (mode === 'shanghai') {
+      return res.status(400).json({ error: 'Für Shanghai bitte den letzten Wurf zurücknehmen und das richtige Segment werfen.' });
+    }
     const correction = correctLatestThrow(state, delta, {
       modeType: modeDef.type,
       checkoutRule: state.game.checkoutRule || DEFAULT_CHECKOUT_RULE,
@@ -4546,7 +4602,7 @@ app.post('/api/live/correct-last', async (req, res) => {
 
     if (correction.legFinished) finishLegAfterCorrection(state, correction, modeDef, generation);
     else if (modeDef.type === 'cricket' && state.game.currentThrow === 3) {
-      finishCricketRound(state, 'correction', generation);
+      finishRoundIfNeeded(state, 'correction', generation);
     }
 
     const throwData = correction.throwData;
@@ -5538,6 +5594,9 @@ function createFireTvServer() {
 
   fireTvApp.use('/icons', express.static(path.join(__dirname, 'public', 'icons')));
   fireTvApp.use('/sounds', express.static(path.join(__dirname, 'public', 'sounds')));
+  fireTvApp.get('/shanghai.js', (_req, res) => {
+    res.sendFile(path.join(__dirname, 'public', 'shanghai.js'));
+  });
   fireTvApp.get('/daily-highscore-display.js', (_req, res) => {
     res.sendFile(path.join(__dirname, 'public', 'daily-highscore-display.js'));
   });

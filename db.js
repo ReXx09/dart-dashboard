@@ -2153,7 +2153,7 @@ class DataStore {
     }
   }
 
-  async recordDuelLeg({ duelId, mode, winnerSlot, startedAt, endedAt = Date.now(), players, eliminationEvents = [], matchComplete = true }) {
+  async recordDuelLeg({ duelId, mode, winnerSlot, winnerSlots = [winnerSlot], startedAt, endedAt = Date.now(), players, eliminationEvents = [], matchComplete = true }) {
     const duel = await this.getDuel(duelId);
     if (!duel) throw new Error('Begegnung nicht gefunden.');
     const expectedSlots = duel.players.map(player => Number(player.player_slot)).sort((a, b) => a - b).join('-');
@@ -2170,7 +2170,8 @@ class DataStore {
     else await this.my.query('UPDATE player_throw_segments SET duel_leg_id = ? WHERE duel_id = ? AND thrown_at >= ? AND thrown_at <= ? AND duel_leg_id IS NULL', [legId, Number(duelId), Number(startedAt || endedAt), endedAt]);
 
     for (const player of Array.isArray(players) ? players : []) {
-      const stats = [legId, Number(duelId), Number(player.slot), String(player.name || 'Spieler'), Number(player.turns || 0), Number(player.totalScored || 0), Number(player.average || 0), Number(player.firstNineAvg || 0), Number(player.bestTurn || 0), Number(player.count60plus || 0), Number(player.count80plus || 0), Number(player.count100plus || 0), Number(player.count140plus || 0), Number(player.count171plus || 0), Number(player.count180 || 0), Number(player.checkoutAttempts || 0), Number(player.checkoutSuccess || 0), Number(player.lastCheckoutValue || 0), Number(player.busts || 0), Number(player.eliminations || 0), Number(player.eliminated || 0), Number(player.slot) === Number(winnerSlot) ? 1 : 0, player.count120plus == null ? null : Number(player.count120plus), player.count160plus == null ? null : Number(player.count160plus)];
+      const won = winnerSlots.some(slot => Number(slot) === Number(player.slot));
+      const stats = [legId, Number(duelId), Number(player.slot), String(player.name || 'Spieler'), Number(player.turns || 0), Number(player.totalScored || 0), Number(player.average || 0), Number(player.firstNineAvg || 0), Number(player.bestTurn || 0), Number(player.count60plus || 0), Number(player.count80plus || 0), Number(player.count100plus || 0), Number(player.count140plus || 0), Number(player.count171plus || 0), Number(player.count180 || 0), Number(player.checkoutAttempts || 0), Number(player.checkoutSuccess || 0), Number(player.lastCheckoutValue || 0), Number(player.busts || 0), Number(player.eliminations || 0), Number(player.eliminated || 0), won ? 1 : 0, player.count120plus == null ? null : Number(player.count120plus), player.count160plus == null ? null : Number(player.count160plus)];
       const columns = 'duel_leg_id, duel_id, player_slot, player_name, darts, scored, average, first_nine_avg, best_turn, count_60plus, count_80plus, count_100plus, count_140plus, count_171plus, count_180, checkout_attempts, checkout_success, checkout_highest, busts, eliminations, eliminated, won, count_120plus, count_160plus';
       const placeholders = stats.map((_, index) => this.isPostgres() ? '$' + (index + 1) : '?').join(', ');
       const query = `INSERT INTO duel_leg_players (${columns}) VALUES (${placeholders})`;
