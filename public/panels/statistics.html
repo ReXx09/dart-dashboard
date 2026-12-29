@@ -837,6 +837,10 @@
     }
 
     // Load stats for current player
+    function isTurnHighscore(entry) {
+      return !entry.legWin && !['checkout', 'cricket', 'elimination', 'shanghai'].includes(entry.kind);
+    }
+
     async function loadStats() {
       if (!currentPlayerId && !currentProfileId) return;
       document.getElementById('overviewTitle').textContent = 'Allgemein';
@@ -864,7 +868,7 @@
             .filter(entry => Number(entry.profileId || 0) > 0
               ? Number(entry.profileId) === currentProfileId
               : String(entry.player || '').trim().toLowerCase() === profileName)
-            .filter(entry => entry.kind !== 'checkout' && entry.kind !== 'cricket' && entry.kind !== 'elimination')
+            .filter(isTurnHighscore)
             .reduce((max, entry) => Math.max(max, Number(entry.score || 0)), 0);
           stats.max_score = Math.max(maxHighscore, Number(stats.max_score || 0));
           renderSummary(stats);
@@ -896,9 +900,9 @@
         const selectedPlayerLabel = (playerSelect.options[playerSelect.selectedIndex] || {}).textContent || '';
         const playerName = selectedPlayerLabel.split(' · ').pop().trim();
         const maxHighscore = highscores
-          .filter(entry => (Number(entry.playerSlot || 0) === Number(currentPlayerId) || String(entry.player || '') === playerName) && entry.kind !== 'checkout' && entry.kind !== 'cricket' && entry.kind !== 'elimination')
+          .filter(entry => (Number(entry.playerSlot || 0) === Number(currentPlayerId) || String(entry.player || '') === playerName) && isTurnHighscore(entry))
           .reduce((max, entry) => Math.max(max, Number(entry.score || 0)), 0);
-        stats.max_score = maxHighscore > 0 ? maxHighscore : Number(stats.max_score || 0);
+        stats.max_score = Math.max(maxHighscore, Number(stats.max_score || 0));
         renderSummary(stats);
         renderOverview(stats);
         renderAvg(stats);
@@ -980,7 +984,7 @@
           stats[`checkout_${rule}_highest`] = totals.checkout[rule].highest;
         }
         const highscores = await fetch('/api/highscores', { cache: 'no-store' }).then(result => result.ok ? result.json() : []);
-        stats.max_score = highscores.reduce((max, entry) => Math.max(max, Number(entry.score || 0)), 0);
+        stats.max_score = highscores.filter(isTurnHighscore).reduce((max, entry) => Math.max(max, Number(entry.score || 0)), 0);
         currentStats = stats;
         renderSummary(stats);
         renderOverview(stats);

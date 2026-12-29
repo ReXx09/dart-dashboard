@@ -2564,7 +2564,7 @@ class DataStore {
     const alias = name => postgres ? `"${name}"` : name;
     const query = `WITH daily AS (
       SELECT * FROM highscores
-      WHERE ts >= ${postgres ? '$1' : '?'} AND NOT (kind = 'elimination' AND leg_win = ${postgres ? 'TRUE' : '1'})
+      WHERE ts >= ${postgres ? '$1' : '?'} AND COALESCE(kind, '') <> 'shanghai' AND NOT (kind = 'elimination' AND leg_win = ${postgres ? 'TRUE' : '1'})
     )
     SELECT id, player, player_slot AS ${alias('playerSlot')}, profile_id AS ${alias('profileId')},
       score, kind, category, game_mode AS ${alias('gameMode')}, checkout_rule AS ${alias('checkoutRule')},

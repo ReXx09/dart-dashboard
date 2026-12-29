@@ -1739,6 +1739,23 @@ function queueCompletedLegStats(state, winner, generation = liveLifecycleGenerat
   return liveCompletionQueue;
 }
 
+// Shared Shanghai wins have no single winner_slot. Only the players who
+// reached the match threshold in the final leg share the match win.
+function wonCompletedMatch(duel, slot) {
+  if (Number(duel.winner_slot) > 0) return Number(duel.winner_slot) === slot;
+  if (duel.mode !== 'shanghai' || duel.status !== 'finished') return false;
+  const wins = new Map();
+  for (const leg of duel.legs || []) {
+    for (const player of leg.players || []) {
+      if (Number(player.won)) {
+        const id = Number(player.player_slot);
+        wins.set(id, (wins.get(id) || 0) + 1);
+      }
+    }
+  }
+  return wins.has(slot) && wins.get(slot) === Math.max(...wins.values());
+}
+
 async function recordCompletedDuelPlayerStats(duel) {
   const usesCurrentCheckoutStats = Number(duel.checkout_stats_version || 1) >= 2;
   const checkoutRule = ['single', 'double', 'master'].includes(String(duel.checkout_rule || '').toLowerCase())
@@ -1749,7 +1766,7 @@ async function recordCompletedDuelPlayerStats(duel) {
   for (const player of duel.players || []) {
     bySlot.set(Number(player.player_slot), {
       playerId: Number(player.player_slot), legs: 0, wins: 0, darts: 0, scored: 0,
-      firstNine: [], count180: 0, count171plus: 0, count140plus: 0, count100plus: 0,
+      bestTurn: 0, firstNine: [], count180: 0, count171plus: 0, count140plus: 0, count100plus: 0,
       checkoutAttempts: 0, checkoutSuccess: 0, highestCheckout: 0, checkouts: { single: [0, 0, 0], double: [0, 0, 0], master: [0, 0, 0] }
     });
   }
@@ -1761,6 +1778,7 @@ async function recordCompletedDuelPlayerStats(duel) {
       row.wins += Number(player.won || 0);
       row.darts += Number(player.darts || 0);
       row.scored += Number(player.scored || 0);
+      row.bestTurn = Math.max(row.bestTurn, Number(player.best_turn || 0));
       if (Number(player.first_nine_avg || 0) > 0) row.firstNine.push(Number(player.first_nine_avg));
       row.count180 += Number(player.count_180 || 0);
       row.count171plus += Number(player.count_171plus || 0);
@@ -1786,11 +1804,12 @@ async function recordCompletedDuelPlayerStats(duel) {
     const firstNineSamples = previousFirstNineSamples + row.firstNine.length;
     const updates = {
       games_played: Number(current.games_played || 0) + 1,
-      games_won: Number(current.games_won || 0) + (Number(duel.winner_slot) === row.playerId ? 1 : 0),
+      games_won: Number(current.games_won || 0) + (wonCompletedMatch(duel, row.playerId) ? 1 : 0),
       legs_played: previousLegs + row.legs,
       legs_won: Number(current.legs_won || 0) + row.wins,
       total_darts: Number(current.total_darts || 0) + row.darts,
       total_scored: Number(current.total_scored || 0) + row.scored,
+      max_score: Math.max(Number(current.max_score || 0), row.bestTurn),
       highest_leg_avg: Math.max(Number(current.highest_leg_avg || 0), ...((duel.legs || []).flatMap(leg => (leg.players || []).filter(player => Number(player.player_slot) === row.playerId).map(player => Number(player.average || 0))))),
       avg_first9: firstNineSamples > 0 ? firstNineTotal / firstNineSamples : 0,
       first_nine_total: firstNineTotal,
@@ -4864,7 +4883,7 @@ app.get('/api/highscores/overview', async (_req, res) => {
         const profileId = resolvePlayerIdentity({ profileId: profilesById.has(storedProfileId) ? storedProfileId : null, name: player.player_name, slot }, profileIdsByName);
         const entry = getGroup(category, mode, profileId, player.player_name);
         entry.gamesPlayed += 1;
-        if (Number(duel.winner_slot) === slot) {
+        if (wonCompletedMatch(duel, slot)) {
           entry.gamesWon += 1;
           if (category === 'duel') entry.duelWins += 1;
           if (category === 'group') entry.groupWins += 1;
@@ -5185,7 +5204,7 @@ async function buildProfileStats(profileId, season) {
       const identity = resolvePlayerIdentity({ profileId: profilesById.has(storedProfileId) ? storedProfileId : null, name: player.player_name, slot }, profileIdsByName);
       if (identity !== profileId) continue;
       stats.games_played += 1;
-      if (Number(duel.winner_slot) === slot) stats.games_won += 1;
+      if (wonCompletedMatch(duel, slot)) stats.games_won += 1;
       for (const leg of duel.legs || []) {
         const legPlayer = (leg.players || []).find(item => Number(item.player_slot) === slot);
         if (!legPlayer) continue;

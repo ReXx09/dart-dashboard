@@ -748,3 +748,36 @@ test('Shanghai: Startdialog mit Gast, Profil und Slot, Spielerwechsel und neues 
     assert.deepEqual(next.body.players.map(p => p.totalScored), [0, 0, 0]);
   });
 });
+
+test('Shanghai: shared wins count for both profiles and highscore totals stay separate from turns', async () => {
+  await withApp(async call => {
+    const [a, b] = await dataStore.saveProfiles([{ name: 'Sandy' }, { name: 'Alex' }]);
+    const start = await call('POST', '/api/duels/start', {
+      mode: 'shanghai', matchType: 'direct', bestOf: 1, keepOrder: true,
+      participants: [{ profileId: a }, { profileId: b }]
+    });
+    assert.equal(start.status, 200, JSON.stringify(start.body));
+    const { duelId } = start.body.game;
+    for (let turn = 0; turn < 14; turn++) {
+      const value = Math.floor(turn / 2) + 1;
+      const dart = await call('POST', '/api/live/throw', { playerIndex: turn % 2, points: value, segment: 'S' + value });
+      assert.equal(dart.status, 200, JSON.stringify(dart.body));
+      const next = await call('POST', '/api/live/next-player');
+      assert.equal(next.status, 200);
+    }
+    await wait(300);
+    const duel = await dataStore.getDuel(duelId);
+    assert.equal(duel.status, 'finished');
+    assert.deepEqual(duel.legs[0].players.map(p => Number(p.won)), [1, 1]);
+    const scores = (await dataStore.getHighscores(500, 'shanghai')).filter(row => Number(row.duelId) === duelId);
+    assert.deepEqual(scores.map(row => Number(row.profileId)).sort(), [a, b].sort());
+    assert.ok(scores.every(row => row.legWin && row.kind === 'shanghai' && row.score === 28));
+    const candidates = await dataStore.getDailyHighscoreCandidates(0);
+    assert.ok(!candidates.some(row => row.kind === 'shanghai'));
+    for (const id of [a, b]) {
+      const stats = (await call('GET', '/api/profiles/' + id + '/stats')).body;
+      assert.deepEqual([stats.games_played, stats.games_won, stats.legs_won, stats.total_scored, stats.max_score,
+        stats.checkout_attempts, stats.checkout_success], [1, 1, 1, 28, 7, 0, 0]);
+    }
+  });
+});
