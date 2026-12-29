@@ -191,6 +191,7 @@
     .metric-player { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .metric-value { color: var(--accent); font-weight: 900; font-variant-numeric: tabular-nums; }
     .metric-empty { color: #555; padding: 12px 0; font-size: .75rem; }
+    .metric-note { color: #999; font-size: .72rem; line-height: 1.5; margin: 10px 0 0; }
     .games-section { margin-top: 18px; }
     .game-highscore-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
     .game-card { background: #141414; border: 1px solid #1e1e1e; border-radius: 14px; overflow: hidden; }
@@ -492,6 +493,7 @@
           </div>
         </div>
         <div class="metric-grid" id="metricGrid"></div>
+        <p class="metric-note">100+, 120+, 140+ und 160+ zählen vollständige Aufnahmen ab dem jeweiligen Wert; höhere Scores zählen daher mehrfach. * 120+ und 160+: Ältere Werte können unvollständig sein. Unzugeordnete Score-Einträge zählen unabhängig vom Begegnungsstatus mit und können bereits in einer Begegnung enthalten sein. Begegnungswerte stammen aus abgeschlossenen Begegnungen; Turniersiege zählen vollständige Turniere.</p>
       </section>
     </div>
 
@@ -665,6 +667,13 @@
 
     const METRICS = [
       ['count180', '180er', '#e63946', value => value],
+      ['count160Plus', '160+ *', '#e76f51', value => value],
+      ['count140Plus', '140+', '#f4a261', value => value],
+      ['count120Plus', '120+ *', '#e9c46a', value => value],
+      ['count100Plus', '100+', '#2a9d8f', value => value],
+      ['duelWins', 'Duell-Siege', '#457b9d', value => value],
+      ['groupWins', 'Mehrspieler-Siege', '#2a9d5b', value => value],
+      ['tournamentWins', 'Turniersiege', '#9b5de5', value => value],
       ['checkoutRateSingle', 'Single-Out-Quote', '#f4a261', value => value === null ? '-' : value + '%'],
       ['checkoutRateDouble', 'Double-Out-Quote', '#ff7f51', value => value === null ? '-' : value + '%'],
       ['checkoutRateMaster', 'Master-Out-Quote', '#e9c46a', value => value === null ? '-' : value + '%'],
@@ -722,51 +731,39 @@
       const mode = document.getElementById('overviewMode').value;
       const metrics = overviewData && overviewData.metrics;
       if (!metrics) { grid.innerHTML = '<div class="metric-empty">Noch keine Statistikdaten vorhanden.</div>'; return; }
+      const profileNames = new Map((overviewData.players || []).map(item => [String(item.profileId), item.player]));
       grid.innerHTML = METRICS.map(([key, title, accent, format]) => {
         const rows = (metrics[key] || [])
           .filter(item => mode === 'gesamt' ? item.mode === 'gesamt' : item.mode === mode)
-          .filter(item => selectedOverviewCategory === 'all' ? (mode === 'gesamt' ? item.category === 'all' : true) : item.category === selectedOverviewCategory)
+          .filter(item => selectedOverviewCategory === 'all' ? item.category === 'all' : item.category === selectedOverviewCategory)
           .filter(item => selectedOverviewPlayer === 'all' || String(item.profileId) === selectedOverviewPlayer)
           .slice(0, 3);
         return '<article class="metric-card" style="--accent:' + accent + '"><h3>' + title + '</h3><ol class="metric-list">' +
-          (rows.length ? rows.map((item, index) => '<li><span class="metric-rank">' + (index + 1) + '</span><span class="metric-player">' + escapeHtml(item.player) + '</span><span class="metric-value">' + format(item[key]) + '</span></li>').join('') : '<li class="metric-empty">Noch keine Daten</li>') +
+          (rows.length ? rows.map((item, index) => '<li><span class="metric-rank">' + (index + 1) + '</span><span class="metric-player">' + escapeHtml(profileNames.get(String(item.profileId)) || item.player) + '</span><span class="metric-value">' + format(item[key]) + '</span></li>').join('') : '<li class="metric-empty">Noch keine Daten</li>') +
           '</ol></article>';
       }).join('');
     }
 
     async function loadOverview() {
       try {
-        const [overviewResponse, scoresResponse] = await Promise.all([
-          fetch('/api/highscores/overview', { cache: 'no-store' }),
-          fetch('/api/highscores', { cache: 'no-store' })
-        ]);
+        const overviewResponse = await fetch('/api/highscores/overview', { cache: 'no-store' });
         if (!overviewResponse.ok) throw new Error('HTTP ' + overviewResponse.status);
         overviewData = await overviewResponse.json();
-        const overviewScores = scoresResponse.ok ? await scoresResponse.json() : [];
         const modeSelect = document.getElementById('overviewMode');
         modeSelect.innerHTML = (overviewData.modes || ['gesamt']).map(mode => '<option value="' + escapeHtml(mode) + '">' + escapeHtml(mode === 'gesamt' ? 'Gesamt' : mode) + '</option>').join('');
-        const categoryLabels = { all: 'Alle Kategorien', single: 'Solospiele', duel: 'Duelle', group: 'Begegnungen', tournament: 'Turniere' };
+        const categoryLabels = { all: 'Alle Kategorien', single: 'Solospiele', duel: 'Duelle', group: 'Begegnungen', tournament: 'Turniere', unassigned: 'Nicht zugeordnet' };
         const categorySelect = document.getElementById('overviewCategory');
         categorySelect.innerHTML = (overviewData.categories || ['all']).map(category => '<option value="' + escapeHtml(category) + '">' + escapeHtml(categoryLabels[category] || category) + '</option>').join('');
         if ([...categorySelect.options].some(option => option.value === selectedOverviewCategory)) categorySelect.value = selectedOverviewCategory;
         else selectedOverviewCategory = 'all';
         const playerSelect = document.getElementById('overviewPlayer');
-        const profileByName = new Map((overviewData.players || []).map(item => [String(item.player || '').trim().toLocaleLowerCase('de-DE'), String(item.profileId || '')]));
-        const highscoreProfileIds = new Set();
-        overviewScores.forEach(entry => {
-          const profileId = Number(entry.profileId || 0);
-          if (profileId > 0) highscoreProfileIds.add(String(profileId));
-          else {
-            const matchingProfileId = profileByName.get(String(entry.player || '').trim().toLocaleLowerCase('de-DE'));
-            if (matchingProfileId) highscoreProfileIds.add(matchingProfileId);
-          }
-        });
+        const profileNames = new Map((overviewData.players || []).map(item => [String(item.profileId), item.player]));
         const playerNames = new Map();
-        (overviewData.players || []).forEach(item => {
-          if (item && item.profileId && item.player && highscoreProfileIds.has(String(item.profileId))) playerNames.set(String(item.profileId), item.player);
-        });
         Object.values(overviewData.metrics || {}).flat().forEach(item => {
-          if (item && item.profileId && item.player && highscoreProfileIds.has(String(item.profileId))) playerNames.set(String(item.profileId), item.player);
+          if (item && item.profileId && item.player) {
+            const id = String(item.profileId);
+            playerNames.set(id, profileNames.get(id) || item.player);
+          }
         });
         playerSelect.innerHTML = '<option value="all">Alle Spieler</option>' + Array.from(playerNames.entries())
           .sort((a, b) => a[1].localeCompare(b[1], 'de'))
@@ -913,6 +910,7 @@
       if (filter === 'checkout-master') return kind === 'checkout' && entry.checkoutRule === 'master';
       if (filter === 'finish') return !!entry.legWin && kind !== 'checkout';
       if (filter === 'manual') return kind === 'manual';
+      if (kind === 'shanghai') return false;
       if (filter === '140') return score >= 140 && score <= 180;
       if (filter === '100') return score >= 100 && score <= 180;
       if (filter === '180' || filter === '177' || filter === '174' || filter === '171' || filter === '167' || filter === '164' || filter === '161' || filter === '160' || filter === '157' || filter === '154' || filter === '151' || filter === '150') {
@@ -956,6 +954,7 @@
       const kind = normalizeKind(entry.kind);
       const entryMode = String(entry.gameMode || '').toLowerCase();
       if (entryMode !== mode) return false;
+      if (mode === 'shanghai') return kind === 'shanghai' && !!entry.legWin && Number(entry.score) > 0;
       if (mode === 'cricket') return kind === 'cricket' || (!entry.legWin && kind !== 'manual' && kind !== 'checkout');
       // Elimination-Siege enden immer exakt beim Zielscore (z.B. 301) und sind daher kein aussagekräftiger Highscore-Wert.
       if (mode === 'elimination' || mode === 'cricket') return Number(entry.score || 0) >= 60 && !entry.legWin && kind !== 'manual' && kind !== 'checkout';

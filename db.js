@@ -6,6 +6,8 @@ const sqlite3 = require('sqlite3');
 const { Pool } = require('pg');
 const mysql = require('mysql2/promise');
 
+const SCORE_HIGHSCORE_KINDS = "'100+', '140+', '150er', '151er', '154er', '157er', '160er', '161er', '164er', '167er', '171er', '174er', '177er', '180er'";
+
 function getDuelCategory(participantCount) {
   const count = Number(participantCount);
   if (count === 2) return { category: 'duel', categoryLabel: '2-Player-Duell' };
@@ -48,6 +50,24 @@ function toBool(value) {
   return false;
 }
 
+function mapHighscoreRow(r) {
+  return {
+    id: Number(r.id || 0),
+    player: String(r.player || ''),
+    playerSlot: Number(r.playerSlot || 0) || null,
+    profileId: Number(r.profileId || 0) || null,
+    score: Number(r.score || 0),
+    kind: r.kind || null,
+    category: ['single', 'duel', 'group', 'tournament'].includes(String(r.category || '')) ? String(r.category) : (Number(r.duelId || 0) > 0 ? 'duel' : 'single'),
+    gameMode: r.gameMode || null,
+    checkoutRule: r.checkoutRule || null,
+    legWin: toBool(r.legWin),
+    duelId: Number(r.duelId || 0) || null,
+    eventKey: r.eventKey || null,
+    ts: Number(r.ts || 0)
+  };
+}
+
 function getThrowCorrectionValues(correction) {
   return [
     Number(correction.playerSlot),
@@ -67,6 +87,22 @@ function getThrowCorrectionValues(correction) {
     Number(correction.correctedAt) || Date.now(),
     correction.season || seasonFromTimestamp(correction.correctedAt)
   ];
+}
+
+// Turn-Highscores tragen die Aufnahme im event_key (duel:<id>:<leg>:<slot>:<kind>:<score>:<turnId>).
+// Wird ein Dart der Aufnahme entfernt oder korrigiert, muss der gespeicherte Eintrag mit weg.
+function getTurnHighscoreDeletion(sync) {
+  const duelId = Number(sync && sync.duelId) > 0 ? Number(sync.duelId) : null;
+  const turnId = Number(sync && sync.turnId) > 0 ? Number(sync.turnId) : null;
+  const legNumber = Number(sync && sync.legNumber) > 0 ? Number(sync.legNumber) : null;
+  const playerSlot = Number(sync && sync.playerSlot) > 0 ? Number(sync.playerSlot) : null;
+  if (!duelId || !turnId || !legNumber || !playerSlot) return null;
+  const params = [duelId, playerSlot, `duel:${duelId}:${legNumber}:${playerSlot}:%:%:${turnId}`];
+  return {
+    sql: 'DELETE FROM highscores WHERE duel_id = ? AND player_slot = ? AND event_key LIKE ?',
+    postgresSql: 'DELETE FROM highscores WHERE duel_id = $1 AND player_slot = $2 AND event_key LIKE $3',
+    params
+  };
 }
 
 const THROW_CORRECTION_COLUMNS = 'player_slot, turn_id, duel_id, original_points, corrected_points, delta, original_remaining, corrected_remaining, original_bust, corrected_bust, original_segment, corrected_segment, action, source, corrected_at, season';
@@ -204,6 +240,7 @@ class DataStore {
     }
 
     await this.ensureDuelSchema();
+    await this.ensureScoreThresholdSchema();
     await this.ensureEliminationSchema();
     await this.ensureProfileGradientSchema();
     await this.ensurePlayerProfileSchema();
@@ -812,6 +849,19 @@ class DataStore {
     try { await this.my.query('ALTER TABLE duel_leg_players ADD COLUMN count_80plus INT NOT NULL DEFAULT 0'); } catch (_err) { }
   }
 
+  async ensureScoreThresholdSchema() {
+    for (const column of ['count_120plus', 'count_160plus']) {
+      const query = `ALTER TABLE duel_leg_players ADD COLUMN ${this.isPostgres() ? 'IF NOT EXISTS ' : ''}${column} INTEGER`;
+      try {
+        if (this.isSQLite()) await this.sqlite.run(query);
+        else if (this.isPostgres()) await this.pg.query(query);
+        else await this.my.query(query);
+      } catch (error) {
+        if (!/duplicate column|already exists/i.test(String(error.message || ''))) throw error;
+      }
+    }
+  }
+
   async ensureHighscoreModeColumn() {
     const queries = this.isSQLite()
       ? ['ALTER TABLE highscores ADD COLUMN game_mode TEXT', 'ALTER TABLE highscores ADD COLUMN checkout_rule TEXT', 'ALTER TABLE highscores ADD COLUMN duel_id INTEGER', 'ALTER TABLE highscores ADD COLUMN category TEXT', 'ALTER TABLE highscores ADD COLUMN player_slot INTEGER']
@@ -1290,31 +1340,90 @@ class DataStore {
     return rows;
   }
 
+  // Zählt pro Profil-ID die verknüpften Datenbankeinträge (Begegnungen, Highscores, Slots).
+  async getProfileUsage() {
+    const all = async sql => {
+      if (this.isSQLite()) return this.sqlite.all(sql);
+      if (this.isPostgres()) return (await this.pg.query(sql)).rows;
+      return (await this.my.query(sql))[0];
+    };
+    const [duelRows, highscoreRows, slotRows] = await Promise.all([
+      all('SELECT dp.profile_id AS pid, COUNT(DISTINCT dp.duel_id) AS duels, MAX(d.created_at) AS last_played FROM duel_players dp LEFT JOIN duels d ON d.id = dp.duel_id WHERE dp.profile_id IS NOT NULL GROUP BY dp.profile_id'),
+      all('SELECT profile_id AS pid, COUNT(*) AS highscores FROM highscores WHERE profile_id IS NOT NULL GROUP BY profile_id'),
+      all('SELECT profile_id AS pid, slot FROM players WHERE profile_id IS NOT NULL ORDER BY slot ASC')
+    ]);
+    const usage = new Map();
+    const entry = pid => {
+      const id = Number(pid);
+      if (!usage.has(id)) usage.set(id, { duels: 0, highscores: 0, lastPlayed: null, slots: [] });
+      return usage.get(id);
+    };
+    duelRows.forEach(row => {
+      const item = entry(row.pid);
+      item.duels = Number(row.duels || 0);
+      item.lastPlayed = Number(row.last_played || 0) || null;
+    });
+    highscoreRows.forEach(row => { entry(row.pid).highscores = Number(row.highscores || 0); });
+    slotRows.forEach(row => { entry(row.pid).slots.push(Number(row.slot)); });
+    return usage;
+  }
+
+  // Liefert die IDs in Eingabereihenfolge, damit Clients neue Profile per ID weiterbearbeiten
+  // statt sie beim nächsten Speichern erneut anzulegen. Ein neues Profil mit bereits vergebenem Namen
+  // wird nur mit allowDuplicateName angelegt (bewusst zweiter Spieler gleichen Namens).
   async saveProfiles(list) {
-    const safeList = Array.isArray(list) ? list : [];
+    const nameKey = name => String(name || '').trim().toLowerCase();
+    const existingNames = new Set((await this.getProfiles()).map(profile => nameKey(profile.name)));
+    const seenIds = new Set();
+    const safeList = [];
+    for (const entry of Array.isArray(list) ? list : []) {
+      const name = String(entry && entry.name || '').trim();
+      if (!name) continue;
+      const id = Number(entry.id || 0) > 0 ? Number(entry.id) : 0;
+      if (id > 0) {
+        if (seenIds.has(id)) continue;
+        seenIds.add(id);
+      } else if (existingNames.has(nameKey(name)) && entry.allowDuplicateName !== true) {
+        const err = new Error('Ein Profil "' + name + '" gibt es schon.');
+        err.code = 'PROFILE_NAME_EXISTS';
+        throw err;
+      } else {
+        existingNames.add(nameKey(name));
+      }
+      safeList.push({ id, name, color: entry.color || null, gradient: entry.gradient || null });
+    }
+    const savedIds = [];
     if (this.isSQLite()) {
       await this.sqlite.exec('BEGIN TRANSACTION');
       try {
         for (const p of safeList) {
-          const id = Number(p.id || 0);
-          if (id > 0) await this.sqlite.run('UPDATE profiles SET name = ?, color = ?, gradient = ? WHERE id = ?', [String(p.name || '').trim(), p.color || null, p.gradient || null, id]);
-          else await this.sqlite.run('INSERT INTO profiles (name, color, gradient) VALUES (?, ?, ?)', [String(p.name || '').trim(), p.color || null, p.gradient || null]);
+          if (p.id > 0) {
+            await this.sqlite.run('UPDATE profiles SET name = ?, color = ?, gradient = ? WHERE id = ?', [p.name, p.color, p.gradient, p.id]);
+            savedIds.push(p.id);
+          } else {
+            const result = await this.sqlite.run('INSERT INTO profiles (name, color, gradient) VALUES (?, ?, ?)', [p.name, p.color, p.gradient]);
+            savedIds.push(Number(result.lastID));
+          }
         }
         await this.sqlite.exec('COMMIT');
       } catch (err) {
         await this.sqlite.exec('ROLLBACK');
         throw err;
       }
-      return;
+      return savedIds;
     }
     if (this.isPostgres()) {
       const client = await this.pg.connect();
       try {
         await client.query('BEGIN');
         for (const p of safeList) {
-          const id = Number(p.id || 0);
-          if (id > 0) await client.query('UPDATE profiles SET name = $1, color = $2, gradient = $3 WHERE id = $4', [String(p.name || '').trim(), p.color || null, p.gradient || null, id]);
-          else await client.query('INSERT INTO profiles (name, color, gradient) VALUES ($1, $2, $3)', [String(p.name || '').trim(), p.color || null, p.gradient || null]);
+          if (p.id > 0) {
+            await client.query('UPDATE profiles SET name = $1, color = $2, gradient = $3 WHERE id = $4', [p.name, p.color, p.gradient, p.id]);
+            savedIds.push(p.id);
+          } else {
+            const result = await client.query('INSERT INTO profiles (name, color, gradient) VALUES ($1, $2, $3) RETURNING id', [p.name, p.color, p.gradient]);
+            savedIds.push(Number(result.rows[0].id));
+          }
         }
         await client.query('COMMIT');
       } catch (err) {
@@ -1323,15 +1432,65 @@ class DataStore {
       } finally {
         client.release();
       }
-      return;
+      return savedIds;
     }
     const connection = await this.my.getConnection();
     try {
       for (const p of safeList) {
-        const id = Number(p.id || 0);
-        if (id > 0) await connection.query('UPDATE profiles SET name = ?, color = ?, gradient = ? WHERE id = ?', [String(p.name || '').trim(), p.color || null, p.gradient || null, id]);
-        else await connection.query('INSERT INTO profiles (name, color, gradient) VALUES (?, ?, ?)', [String(p.name || '').trim(), p.color || null, p.gradient || null]);
+        if (p.id > 0) {
+          await connection.query('UPDATE profiles SET name = ?, color = ?, gradient = ? WHERE id = ?', [p.name, p.color, p.gradient, p.id]);
+          savedIds.push(p.id);
+        } else {
+          const [result] = await connection.query('INSERT INTO profiles (name, color, gradient) VALUES (?, ?, ?)', [p.name, p.color, p.gradient]);
+          savedIds.push(Number(result.insertId));
+        }
       }
+    } finally {
+      connection.release();
+    }
+    return savedIds;
+  }
+
+  async deleteProfile(id) {
+    const profileId = Number(id || 0);
+    if (!(profileId > 0)) return false;
+    if (this.isSQLite()) {
+      await this.sqlite.exec('BEGIN TRANSACTION');
+      try {
+        const result = await this.sqlite.run('DELETE FROM profiles WHERE id = ?', [profileId]);
+        await this.sqlite.run('UPDATE players SET profile_id = NULL WHERE profile_id = ?', [profileId]);
+        await this.sqlite.exec('COMMIT');
+        return result.changes > 0;
+      } catch (err) {
+        await this.sqlite.exec('ROLLBACK');
+        throw err;
+      }
+    }
+    if (this.isPostgres()) {
+      const client = await this.pg.connect();
+      try {
+        await client.query('BEGIN');
+        const result = await client.query('DELETE FROM profiles WHERE id = $1', [profileId]);
+        await client.query('UPDATE players SET profile_id = NULL WHERE profile_id = $1', [profileId]);
+        await client.query('COMMIT');
+        return result.rowCount > 0;
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      } finally {
+        client.release();
+      }
+    }
+    const connection = await this.my.getConnection();
+    try {
+      await connection.beginTransaction();
+      const [result] = await connection.query('DELETE FROM profiles WHERE id = ?', [profileId]);
+      await connection.query('UPDATE players SET profile_id = NULL WHERE profile_id = ?', [profileId]);
+      await connection.commit();
+      return result.affectedRows > 0;
+    } catch (err) {
+      await connection.rollback();
+      throw err;
     } finally {
       connection.release();
     }
@@ -1622,6 +1781,59 @@ class DataStore {
     return Promise.all(rows.map(row => this.getDuel(row.id)));
   }
 
+  async getLegacyScoreThresholdCounts() {
+    const query = `SELECT h.duel_id, h.player_slot,
+      SUM(CASE WHEN h.score >= 120 THEN 1 ELSE 0 END) AS count_120plus,
+      SUM(CASE WHEN h.score >= 160 THEN 1 ELSE 0 END) AS count_160plus
+      FROM highscores h
+      JOIN duels d ON d.id = h.duel_id AND d.status = 'finished'
+      JOIN duel_legs l ON l.id = (
+        SELECT l2.id FROM duel_legs l2 WHERE l2.duel_id = h.duel_id
+          AND (l2.started_at <= h.ts OR
+            (l2.leg_number = 1 AND h.ts >= d.started_at AND h.ts <= l2.ended_at))
+        ORDER BY l2.started_at DESC, l2.leg_number DESC LIMIT 1
+      )
+      JOIN duel_leg_players p ON p.duel_leg_id = l.id AND p.player_slot = h.player_slot
+      WHERE p.count_120plus IS NULL AND h.score BETWEEN 120 AND 180
+        AND h.kind IN (${SCORE_HIGHSCORE_KINDS})
+      GROUP BY h.duel_id, h.player_slot`;
+    if (this.isSQLite()) return this.sqlite.all(query);
+    if (this.isPostgres()) return (await this.pg.query(query)).rows;
+    return (await this.my.query(query))[0];
+  }
+
+  async getUnassignedScoreThresholdCounts() {
+    const query = `SELECT player, profile_id, game_mode,
+      COUNT(*) AS count_100plus,
+      SUM(CASE WHEN score >= 120 THEN 1 ELSE 0 END) AS count_120plus,
+      SUM(CASE WHEN score >= 140 THEN 1 ELSE 0 END) AS count_140plus,
+      SUM(CASE WHEN score >= 160 THEN 1 ELSE 0 END) AS count_160plus,
+      SUM(CASE WHEN score >= 171 THEN 1 ELSE 0 END) AS count_171plus,
+      SUM(CASE WHEN score = 180 THEN 1 ELSE 0 END) AS count_180
+      FROM highscores
+      WHERE (duel_id IS NULL OR duel_id = 0) AND score BETWEEN 100 AND 180
+        AND kind IN (${SCORE_HIGHSCORE_KINDS})
+      GROUP BY player, profile_id, game_mode`;
+    if (this.isSQLite()) return this.sqlite.all(query);
+    if (this.isPostgres()) return (await this.pg.query(query)).rows;
+    return (await this.my.query(query))[0];
+  }
+
+  async getFinishedTournamentWinners() {
+    const query = `SELECT t.id, t.mode, t.winner_slot, p.profile_id,
+      COALESCE(p.player_name, CASE WHEN m.player_one_slot = t.winner_slot THEN m.player_one_name
+        WHEN m.player_two_slot = t.winner_slot THEN m.player_two_name END) AS player_name
+      FROM tournaments t
+      JOIN tournament_matches m ON m.tournament_id = t.id
+        AND m.round = (SELECT MAX(final_match.round) FROM tournament_matches final_match WHERE final_match.tournament_id = t.id)
+        AND m.status = 'finished' AND m.winner_slot = t.winner_slot
+      LEFT JOIN duel_players p ON p.duel_id = m.duel_id AND p.player_slot = t.winner_slot
+      WHERE t.status = 'finished' AND t.winner_slot IS NOT NULL`;
+    if (this.isSQLite()) return this.sqlite.all(query);
+    if (this.isPostgres()) return (await this.pg.query(query)).rows;
+    return (await this.my.query(query))[0];
+  }
+
   async listAvailableSeasons() {
     const queries = this.isSQLite()
       ? [
@@ -1701,22 +1913,22 @@ class DataStore {
   }
 
   async getSegmentAnalysis(playerSlot, mode = '', duelId = null, season = DEFAULT_STATS_SEASON, duelLegId = null, profileId = null) {
-    const slot = Number(playerSlot);
+    const slot = Number(playerSlot) > 0 ? Number(playerSlot) : null;
     const encounterId = Number(duelId) > 0 ? Number(duelId) : null;
     const legId = Number(duelLegId) > 0 ? Number(duelLegId) : null;
     const identityProfileId = Number(profileId) > 0 ? Number(profileId) : null;
     let rows;
     if (this.isSQLite()) rows = await this.sqlite.all(
-      'SELECT segment, points, mode, bust FROM player_throw_segments WHERE player_slot = ? AND season = ? AND (? = \'\' OR mode = ?) AND (? IS NULL OR duel_id = ?) AND (? IS NULL OR duel_leg_id = ?) AND (? IS NULL OR EXISTS (SELECT 1 FROM duel_players WHERE duel_players.duel_id = player_throw_segments.duel_id AND duel_players.player_slot = player_throw_segments.player_slot AND duel_players.profile_id = ?)) ORDER BY thrown_at ASC',
-      [slot, season, String(mode || ''), String(mode || ''), encounterId, encounterId, legId, legId, identityProfileId, identityProfileId]
+      'SELECT segment, points, mode, bust FROM player_throw_segments WHERE (? IS NULL OR player_slot = ?) AND season = ? AND (? = \'\' OR mode = ?) AND (? IS NULL OR duel_id = ?) AND (? IS NULL OR duel_leg_id = ?) AND (? IS NULL OR EXISTS (SELECT 1 FROM duel_players WHERE duel_players.duel_id = player_throw_segments.duel_id AND duel_players.player_slot = player_throw_segments.player_slot AND duel_players.profile_id = ?)) ORDER BY thrown_at ASC',
+      [slot, slot, season, String(mode || ''), String(mode || ''), encounterId, encounterId, legId, legId, identityProfileId, identityProfileId]
     );
     else if (this.isPostgres()) rows = (await this.pg.query(
-      'SELECT segment, points, mode, bust FROM player_throw_segments WHERE player_slot = $1 AND season = $2 AND ($3 = \'\' OR mode = $3) AND ($4 IS NULL OR duel_id = $4) AND ($5 IS NULL OR duel_leg_id = $5) AND ($6 IS NULL OR EXISTS (SELECT 1 FROM duel_players WHERE duel_players.duel_id = player_throw_segments.duel_id AND duel_players.player_slot = player_throw_segments.player_slot AND duel_players.profile_id = $6)) ORDER BY thrown_at ASC',
+      'SELECT segment, points, mode, bust FROM player_throw_segments WHERE ($1::int IS NULL OR player_slot = $1) AND season = $2 AND ($3 = \'\' OR mode = $3) AND ($4 IS NULL OR duel_id = $4) AND ($5 IS NULL OR duel_leg_id = $5) AND ($6 IS NULL OR EXISTS (SELECT 1 FROM duel_players WHERE duel_players.duel_id = player_throw_segments.duel_id AND duel_players.player_slot = player_throw_segments.player_slot AND duel_players.profile_id = $6)) ORDER BY thrown_at ASC',
       [slot, season, String(mode || ''), encounterId, legId, identityProfileId]
     )).rows;
     else rows = (await this.my.query(
-      'SELECT segment, points, mode, bust FROM player_throw_segments WHERE player_slot = ? AND season = ? AND (? = \'\' OR mode = ?) AND (? IS NULL OR duel_id = ?) AND (? IS NULL OR duel_leg_id = ?) AND (? IS NULL OR EXISTS (SELECT 1 FROM duel_players WHERE duel_players.duel_id = player_throw_segments.duel_id AND duel_players.player_slot = player_throw_segments.player_slot AND duel_players.profile_id = ?)) ORDER BY thrown_at ASC',
-      [slot, season, String(mode || ''), String(mode || ''), encounterId, encounterId, legId, legId, identityProfileId, identityProfileId]
+      'SELECT segment, points, mode, bust FROM player_throw_segments WHERE (? IS NULL OR player_slot = ?) AND season = ? AND (? = \'\' OR mode = ?) AND (? IS NULL OR duel_id = ?) AND (? IS NULL OR duel_leg_id = ?) AND (? IS NULL OR EXISTS (SELECT 1 FROM duel_players WHERE duel_players.duel_id = player_throw_segments.duel_id AND duel_players.player_slot = player_throw_segments.player_slot AND duel_players.profile_id = ?)) ORDER BY thrown_at ASC',
+      [slot, slot, season, String(mode || ''), String(mode || ''), encounterId, encounterId, legId, legId, identityProfileId, identityProfileId]
     ))[0];
 
     const bySegment = new Map();
@@ -1799,16 +2011,63 @@ class DataStore {
   }
 
   async cancelDuel(id, endedAt = Date.now()) {
-    const values = [endedAt, endedAt, Number(id)];
-    if (this.isSQLite()) await this.sqlite.run('UPDATE duels SET status = \'canceled\', ended_at = ?, updated_at = ? WHERE id = ?', values);
-    else if (this.isPostgres()) await this.pg.query('UPDATE duels SET status = \'canceled\', ended_at = $1, updated_at = $2 WHERE id = $3', values);
-    else await this.my.query('UPDATE duels SET status = \'canceled\', ended_at = ?, updated_at = ? WHERE id = ?', values);
-    await this.deleteDuelHighscores(id);
-    await this.deleteDuelEliminations(id);
     const safeId = Number(id);
-    if (this.isSQLite()) await this.sqlite.run('DELETE FROM leg_history WHERE duel_id = ?', [safeId]);
-    else if (this.isPostgres()) await this.pg.query('DELETE FROM leg_history WHERE duel_id = $1', [safeId]);
-    else await this.my.query('DELETE FROM leg_history WHERE duel_id = ?', [safeId]);
+    if (!Number.isFinite(safeId) || safeId <= 0) throw new Error('Ungültige Begegnungs-ID.');
+    if (this.isSQLite()) {
+      await this.sqlite.exec('BEGIN TRANSACTION');
+      try {
+        await this.sqlite.run('UPDATE duels SET status = \'canceled\', ended_at = ?, winner_slot = NULL, total_legs = 0, updated_at = ? WHERE id = ?', [endedAt, endedAt, safeId]);
+        await this.sqlite.run('DELETE FROM duel_leg_players WHERE duel_id = ?', [safeId]);
+        await this.sqlite.run('DELETE FROM duel_legs WHERE duel_id = ?', [safeId]);
+        await this.sqlite.run('DELETE FROM player_throw_segments WHERE duel_id = ?', [safeId]);
+        await this.sqlite.run('DELETE FROM throw_corrections WHERE duel_id = ?', [safeId]);
+        await this.sqlite.run('DELETE FROM highscores WHERE duel_id = ?', [safeId]);
+        await this.sqlite.run('DELETE FROM duel_eliminations WHERE duel_id = ?', [safeId]);
+        await this.sqlite.run('DELETE FROM leg_history WHERE duel_id = ?', [safeId]);
+        await this.sqlite.exec('COMMIT');
+      } catch (err) {
+        await this.sqlite.exec('ROLLBACK');
+        throw err;
+      }
+    } else if (this.isPostgres()) {
+      const client = await this.pg.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query('UPDATE duels SET status = \'canceled\', ended_at = $1, winner_slot = NULL, total_legs = 0, updated_at = $2 WHERE id = $3', [endedAt, endedAt, safeId]);
+        await client.query('DELETE FROM duel_leg_players WHERE duel_id = $1', [safeId]);
+        await client.query('DELETE FROM duel_legs WHERE duel_id = $1', [safeId]);
+        await client.query('DELETE FROM player_throw_segments WHERE duel_id = $1', [safeId]);
+        await client.query('DELETE FROM throw_corrections WHERE duel_id = $1', [safeId]);
+        await client.query('DELETE FROM highscores WHERE duel_id = $1', [safeId]);
+        await client.query('DELETE FROM duel_eliminations WHERE duel_id = $1', [safeId]);
+        await client.query('DELETE FROM leg_history WHERE duel_id = $1', [safeId]);
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      } finally {
+        client.release();
+      }
+    } else {
+      const connection = await this.my.getConnection();
+      try {
+        await connection.beginTransaction();
+        await connection.query('UPDATE duels SET status = \'canceled\', ended_at = ?, winner_slot = NULL, total_legs = 0, updated_at = ? WHERE id = ?', [endedAt, endedAt, safeId]);
+        await connection.query('DELETE FROM duel_leg_players WHERE duel_id = ?', [safeId]);
+        await connection.query('DELETE FROM duel_legs WHERE duel_id = ?', [safeId]);
+        await connection.query('DELETE FROM player_throw_segments WHERE duel_id = ?', [safeId]);
+        await connection.query('DELETE FROM throw_corrections WHERE duel_id = ?', [safeId]);
+        await connection.query('DELETE FROM highscores WHERE duel_id = ?', [safeId]);
+        await connection.query('DELETE FROM duel_eliminations WHERE duel_id = ?', [safeId]);
+        await connection.query('DELETE FROM leg_history WHERE duel_id = ?', [safeId]);
+        await connection.commit();
+      } catch (err) {
+        await connection.rollback();
+        throw err;
+      } finally {
+        connection.release();
+      }
+    }
     return this.getDuel(id);
   }
 
@@ -1838,6 +2097,7 @@ class DataStore {
         await this.sqlite.run('DELETE FROM duel_legs WHERE duel_id = ?', [safeId]);
         await this.sqlite.run('DELETE FROM duel_players WHERE duel_id = ?', [safeId]);
         await this.sqlite.run('DELETE FROM player_throw_segments WHERE duel_id = ?', [safeId]);
+        await this.sqlite.run('DELETE FROM throw_corrections WHERE duel_id = ?', [safeId]);
         await this.sqlite.run('DELETE FROM highscores WHERE duel_id = ?', [safeId]);
         await this.sqlite.run('DELETE FROM duel_eliminations WHERE duel_id = ?', [safeId]);
         await this.sqlite.run('DELETE FROM leg_history WHERE duel_id = ?', [safeId]);
@@ -1857,6 +2117,7 @@ class DataStore {
         await client.query('DELETE FROM duel_legs WHERE duel_id = $1', [safeId]);
         await client.query('DELETE FROM duel_players WHERE duel_id = $1', [safeId]);
         await client.query('DELETE FROM player_throw_segments WHERE duel_id = $1', [safeId]);
+        await client.query('DELETE FROM throw_corrections WHERE duel_id = $1', [safeId]);
         await client.query('DELETE FROM highscores WHERE duel_id = $1', [safeId]);
         await client.query('DELETE FROM duel_eliminations WHERE duel_id = $1', [safeId]);
         await client.query('DELETE FROM leg_history WHERE duel_id = $1', [safeId]);
@@ -1877,6 +2138,7 @@ class DataStore {
       await connection.query('DELETE FROM duel_legs WHERE duel_id = ?', [safeId]);
       await connection.query('DELETE FROM duel_players WHERE duel_id = ?', [safeId]);
       await connection.query('DELETE FROM player_throw_segments WHERE duel_id = ?', [safeId]);
+      await connection.query('DELETE FROM throw_corrections WHERE duel_id = ?', [safeId]);
       await connection.query('DELETE FROM highscores WHERE duel_id = ?', [safeId]);
       await connection.query('DELETE FROM duel_eliminations WHERE duel_id = ?', [safeId]);
       await connection.query('DELETE FROM leg_history WHERE duel_id = ?', [safeId]);
@@ -1891,7 +2153,7 @@ class DataStore {
     }
   }
 
-  async recordDuelLeg({ duelId, mode, winnerSlot, startedAt, endedAt = Date.now(), players, eliminationEvents = [], matchComplete = true }) {
+  async recordDuelLeg({ duelId, mode, winnerSlot, winnerSlots = [winnerSlot], startedAt, endedAt = Date.now(), players, eliminationEvents = [], matchComplete = true }) {
     const duel = await this.getDuel(duelId);
     if (!duel) throw new Error('Begegnung nicht gefunden.');
     const expectedSlots = duel.players.map(player => Number(player.player_slot)).sort((a, b) => a - b).join('-');
@@ -1908,10 +2170,14 @@ class DataStore {
     else await this.my.query('UPDATE player_throw_segments SET duel_leg_id = ? WHERE duel_id = ? AND thrown_at >= ? AND thrown_at <= ? AND duel_leg_id IS NULL', [legId, Number(duelId), Number(startedAt || endedAt), endedAt]);
 
     for (const player of Array.isArray(players) ? players : []) {
-      const stats = [legId, Number(duelId), Number(player.slot), String(player.name || 'Spieler'), Number(player.turns || 0), Number(player.totalScored || 0), Number(player.average || 0), Number(player.firstNineAvg || 0), Number(player.bestTurn || 0), Number(player.count60plus || 0), Number(player.count80plus || 0), Number(player.count100plus || 0), Number(player.count140plus || 0), Number(player.count171plus || 0), Number(player.count180 || 0), Number(player.checkoutAttempts || 0), Number(player.checkoutSuccess || 0), Number(player.lastCheckoutValue || 0), Number(player.busts || 0), Number(player.eliminations || 0), Number(player.eliminated || 0), Number(player.slot) === Number(winnerSlot) ? 1 : 0];
-      if (this.isSQLite()) await this.sqlite.run('INSERT INTO duel_leg_players (duel_leg_id, duel_id, player_slot, player_name, darts, scored, average, first_nine_avg, best_turn, count_60plus, count_80plus, count_100plus, count_140plus, count_171plus, count_180, checkout_attempts, checkout_success, checkout_highest, busts, eliminations, eliminated, won) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', stats);
-      else if (this.isPostgres()) await this.pg.query('INSERT INTO duel_leg_players (duel_leg_id, duel_id, player_slot, player_name, darts, scored, average, first_nine_avg, best_turn, count_60plus, count_80plus, count_100plus, count_140plus, count_171plus, count_180, checkout_attempts, checkout_success, checkout_highest, busts, eliminations, eliminated, won) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)', stats);
-      else await this.my.query('INSERT INTO duel_leg_players (duel_leg_id, duel_id, player_slot, player_name, darts, scored, average, first_nine_avg, best_turn, count_60plus, count_80plus, count_100plus, count_140plus, count_171plus, count_180, checkout_attempts, checkout_success, checkout_highest, busts, eliminations, eliminated, won) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', stats);
+      const won = winnerSlots.some(slot => Number(slot) === Number(player.slot));
+      const stats = [legId, Number(duelId), Number(player.slot), String(player.name || 'Spieler'), Number(player.turns || 0), Number(player.totalScored || 0), Number(player.average || 0), Number(player.firstNineAvg || 0), Number(player.bestTurn || 0), Number(player.count60plus || 0), Number(player.count80plus || 0), Number(player.count100plus || 0), Number(player.count140plus || 0), Number(player.count171plus || 0), Number(player.count180 || 0), Number(player.checkoutAttempts || 0), Number(player.checkoutSuccess || 0), Number(player.lastCheckoutValue || 0), Number(player.busts || 0), Number(player.eliminations || 0), Number(player.eliminated || 0), won ? 1 : 0, player.count120plus == null ? null : Number(player.count120plus), player.count160plus == null ? null : Number(player.count160plus)];
+      const columns = 'duel_leg_id, duel_id, player_slot, player_name, darts, scored, average, first_nine_avg, best_turn, count_60plus, count_80plus, count_100plus, count_140plus, count_171plus, count_180, checkout_attempts, checkout_success, checkout_highest, busts, eliminations, eliminated, won, count_120plus, count_160plus';
+      const placeholders = stats.map((_, index) => this.isPostgres() ? '$' + (index + 1) : '?').join(', ');
+      const query = `INSERT INTO duel_leg_players (${columns}) VALUES (${placeholders})`;
+      if (this.isSQLite()) await this.sqlite.run(query, stats);
+      else if (this.isPostgres()) await this.pg.query(query, stats);
+      else await this.my.query(query, stats);
     }
     for (const event of Array.isArray(eliminationEvents) ? eliminationEvents : []) {
       const values = [Number(duelId), legId, Number(event.eliminatorSlot), String(event.eliminatorName || 'Spieler'), Number(event.eliminatedSlot), String(event.eliminatedName || 'Spieler'), Number(event.createdAt || endedAt)];
@@ -2132,6 +2398,7 @@ class DataStore {
     const updatedAt = Date.now();
     const correctionValues = getThrowCorrectionValues(correction);
     const segmentStatements = getSegmentSyncStatements(correction.segmentSync);
+    const highscoreDeletion = getTurnHighscoreDeletion(correction.highscoreSync);
     const sqliteCorrection = `INSERT INTO throw_corrections (${THROW_CORRECTION_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
     const postgresCorrection = `INSERT INTO throw_corrections (${THROW_CORRECTION_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`;
 
@@ -2144,6 +2411,7 @@ class DataStore {
         );
         await this.sqlite.run(sqliteCorrection, correctionValues);
         for (const statement of segmentStatements) await this.sqlite.run(statement.sql, statement.params);
+        if (highscoreDeletion) await this.sqlite.run(highscoreDeletion.sql, highscoreDeletion.params);
         await this.sqlite.exec('COMMIT');
       } catch (error) {
         await this.sqlite.exec('ROLLBACK');
@@ -2162,6 +2430,7 @@ class DataStore {
         );
         await client.query(postgresCorrection, correctionValues);
         for (const statement of segmentStatements) await client.query(statement.postgresSql, statement.postgresParams);
+        if (highscoreDeletion) await client.query(highscoreDeletion.postgresSql, highscoreDeletion.params);
         await client.query('COMMIT');
       } catch (error) {
         await client.query('ROLLBACK');
@@ -2181,6 +2450,7 @@ class DataStore {
       );
       await connection.query(sqliteCorrection, correctionValues);
       for (const statement of segmentStatements) await connection.query(statement.sql, statement.params);
+      if (highscoreDeletion) await connection.query(highscoreDeletion.sql, highscoreDeletion.params);
       await connection.commit();
     } catch (error) {
       await connection.rollback();
@@ -2193,6 +2463,7 @@ class DataStore {
   async saveLiveStateWithUndo(state, undo) {
     const payload = JSON.stringify(state);
     const updatedAt = Date.now();
+    const highscoreDeletion = getTurnHighscoreDeletion(undo);
     const correctionValues = getThrowCorrectionValues({
       ...undo,
       action: 'undo',
@@ -2205,6 +2476,7 @@ class DataStore {
       await this.sqlite.exec('BEGIN IMMEDIATE');
       try {
         await this.sqlite.run('DELETE FROM player_throw_segments WHERE player_slot = ? AND thrown_at = ? AND (? IS NULL OR duel_id = ?)', [Number(undo.playerSlot), Number(undo.thrownAt), Number(undo.duelId) > 0 ? Number(undo.duelId) : null, Number(undo.duelId) > 0 ? Number(undo.duelId) : null]);
+        if (highscoreDeletion) await this.sqlite.run(highscoreDeletion.sql, highscoreDeletion.params);
         await this.sqlite.run('INSERT INTO live_state (id, payload, updated_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at', [payload, updatedAt]);
         await this.sqlite.run(sqliteCorrection, correctionValues);
         await this.sqlite.exec('COMMIT');
@@ -2220,6 +2492,7 @@ class DataStore {
       try {
         await client.query('BEGIN');
         await client.query('DELETE FROM player_throw_segments WHERE player_slot = $1 AND thrown_at = $2 AND ($3 IS NULL OR duel_id = $3)', [Number(undo.playerSlot), Number(undo.thrownAt), Number(undo.duelId) > 0 ? Number(undo.duelId) : null]);
+        if (highscoreDeletion) await client.query(highscoreDeletion.postgresSql, highscoreDeletion.params);
         await client.query('INSERT INTO live_state (id, payload, updated_at) VALUES (1, $1, $2) ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = EXCLUDED.updated_at', [payload, updatedAt]);
         await client.query(postgresCorrection, correctionValues);
         await client.query('COMMIT');
@@ -2236,6 +2509,7 @@ class DataStore {
     try {
       await connection.beginTransaction();
       await connection.query('DELETE FROM player_throw_segments WHERE player_slot = ? AND thrown_at = ? AND (? IS NULL OR duel_id = ?)', [Number(undo.playerSlot), Number(undo.thrownAt), Number(undo.duelId) > 0 ? Number(undo.duelId) : null, Number(undo.duelId) > 0 ? Number(undo.duelId) : null]);
+      if (highscoreDeletion) await connection.query(highscoreDeletion.sql, highscoreDeletion.params);
       await connection.query('INSERT INTO live_state (id, payload, updated_at) VALUES (1, ?, ?) ON DUPLICATE KEY UPDATE payload = VALUES(payload), updated_at = VALUES(updated_at)', [payload, updatedAt]);
       await connection.query(sqliteCorrection, correctionValues);
       await connection.commit();
@@ -2247,46 +2521,63 @@ class DataStore {
     }
   }
 
-  async getHighscores(limit = 100, gameMode = '', includeActive = false) {
-    const safeLimit = Math.max(1, Math.min(500, Number(limit || 100)));
+  async getHighscores(limit = 100, gameMode = '', includeActive = false, fromTs = null) {
+    const requestedLimit = Number(limit || 100);
+    const safeLimit = Number.isFinite(requestedLimit)
+      ? Math.max(1, Math.min(5000, requestedLimit))
+      : 100;
     const safeMode = String(gameMode || '').trim();
+    const safeFromTs = Number.isFinite(Number(fromTs)) && fromTs !== null ? Number(fromTs) : null;
     const validEncounter = (includeActive ? '1 = 1' : "(duel_id IS NULL OR EXISTS (SELECT 1 FROM duels d WHERE d.id = highscores.duel_id AND d.status = 'finished'))") + " AND NOT (kind = 'elimination' AND leg_win = 1)";
+    const filters = [];
+    const params = [];
+    if (safeMode) { filters.push('game_mode'); params.push(safeMode); }
+    if (safeFromTs !== null) { filters.push('ts'); params.push(safeFromTs); }
+    params.push(safeLimit);
+    const filterSql = placeholder => filters.map((column, index) => ' AND ' + column + (column === 'ts' ? ' >= ' : ' = ') + placeholder(index + 1)).join('');
     let rows = [];
 
     if (this.isSQLite()) {
       rows = await this.sqlite.all(
-        'SELECT id, player, player_slot AS playerSlot, profile_id AS profileId, score, kind, category, game_mode AS gameMode, checkout_rule AS checkoutRule, leg_win AS legWin, ts, duel_id AS duelId, event_key AS eventKey FROM highscores WHERE ' + validEncounter + (safeMode ? ' AND game_mode = ? ' : ' ') + 'ORDER BY score DESC, ts DESC LIMIT ?',
-        safeMode ? [safeMode, safeLimit] : [safeLimit]
+        'SELECT id, player, player_slot AS playerSlot, profile_id AS profileId, score, kind, category, game_mode AS gameMode, checkout_rule AS checkoutRule, leg_win AS legWin, ts, duel_id AS duelId, event_key AS eventKey FROM highscores WHERE ' + validEncounter + filterSql(() => '?') + ' ORDER BY score DESC, ts DESC LIMIT ?',
+        params
       );
     } else if (this.isPostgres()) {
       const result = await this.pg.query(
-        'SELECT id, player, player_slot AS "playerSlot", profile_id AS "profileId", score, kind, category, game_mode AS "gameMode", checkout_rule AS "checkoutRule", leg_win AS "legWin", ts, duel_id AS "duelId", event_key AS "eventKey" FROM highscores WHERE ' + validEncounter + (safeMode ? ' AND game_mode = $1 ' : ' ') + 'ORDER BY score DESC, ts DESC LIMIT $' + (safeMode ? '2' : '1'),
-        safeMode ? [safeMode, safeLimit] : [safeLimit]
+        'SELECT id, player, player_slot AS "playerSlot", profile_id AS "profileId", score, kind, category, game_mode AS "gameMode", checkout_rule AS "checkoutRule", leg_win AS "legWin", ts, duel_id AS "duelId", event_key AS "eventKey" FROM highscores WHERE ' + validEncounter + filterSql(index => '$' + index) + ' ORDER BY score DESC, ts DESC LIMIT $' + params.length,
+        params
       );
       rows = result.rows;
     } else {
       const result = await this.my.query(
-        'SELECT id, player, player_slot AS playerSlot, profile_id AS profileId, score, kind, category, game_mode AS gameMode, checkout_rule AS checkoutRule, leg_win AS legWin, ts, duel_id AS duelId, event_key AS eventKey FROM highscores WHERE ' + validEncounter + (safeMode ? ' AND game_mode = ? ' : ' ') + 'ORDER BY score DESC, ts DESC LIMIT ?',
-        safeMode ? [safeMode, safeLimit] : [safeLimit]
+        'SELECT id, player, player_slot AS playerSlot, profile_id AS profileId, score, kind, category, game_mode AS gameMode, checkout_rule AS checkoutRule, leg_win AS legWin, ts, duel_id AS duelId, event_key AS eventKey FROM highscores WHERE ' + validEncounter + filterSql(() => '?') + ' ORDER BY score DESC, ts DESC LIMIT ?',
+        params
       );
       rows = result[0];
     }
 
-    return rows.map((r) => ({
-      id: Number(r.id || 0),
-      player: String(r.player || ''),
-      playerSlot: Number(r.playerSlot || 0) || null,
-      profileId: Number(r.profileId || 0) || null,
-      score: Number(r.score || 0),
-      kind: r.kind || null,
-      category: ['single', 'duel', 'group', 'tournament'].includes(String(r.category || '')) ? String(r.category) : (Number(r.duelId || 0) > 0 ? 'duel' : 'single'),
-      gameMode: r.gameMode || null,
-      checkoutRule: r.checkoutRule || null,
-      legWin: toBool(r.legWin),
-      duelId: Number(r.duelId || 0) || null,
-      eventKey: r.eventKey || null,
-      ts: Number(r.ts || 0)
-    }));
+    return rows.map(mapHighscoreRow);
+  }
+
+  async getDailyHighscoreCandidates(fromTs) {
+    const postgres = this.isPostgres();
+    const alias = name => postgres ? `"${name}"` : name;
+    const query = `WITH daily AS (
+      SELECT * FROM highscores
+      WHERE ts >= ${postgres ? '$1' : '?'} AND COALESCE(kind, '') <> 'shanghai' AND NOT (kind = 'elimination' AND leg_win = ${postgres ? 'TRUE' : '1'})
+    )
+    SELECT id, player, player_slot AS ${alias('playerSlot')}, profile_id AS ${alias('profileId')},
+      score, kind, category, game_mode AS ${alias('gameMode')}, checkout_rule AS ${alias('checkoutRule')},
+      leg_win AS ${alias('legWin')}, ts, duel_id AS ${alias('duelId')}, event_key AS ${alias('eventKey')}
+    FROM daily
+    WHERE score = (SELECT MAX(score) FROM daily)
+      OR (kind = 'checkout' AND score = (SELECT MAX(score) FROM daily WHERE kind = 'checkout'))
+    ORDER BY score DESC, ts ASC, id ASC`;
+    let rows;
+    if (this.isSQLite()) rows = await this.sqlite.all(query, [fromTs]);
+    else if (postgres) rows = (await this.pg.query(query, [fromTs])).rows;
+    else rows = (await this.my.query(query, [fromTs]))[0];
+    return rows.map(mapHighscoreRow);
   }
 
   async addHighscore(entry) {
@@ -2372,18 +2663,27 @@ class DataStore {
     return (await this.my.query('SELECT * FROM highscores WHERE id = ?', [safeId]))[0][0] || null;
   }
 
-  async updateHighscore(id, player, score, playerSlot = null) {
+  async updateHighscore(id, player, score, playerSlot = null, kind = null, profileId) {
     const safeId = Number(id);
     if (!Number.isFinite(safeId) || safeId <= 0) return;
+    const updateProfile = arguments.length >= 6;
     if (this.isSQLite()) {
-      await this.sqlite.run('UPDATE highscores SET player = ?, player_slot = ?, score = ? WHERE id = ?', [player, playerSlot, score, safeId]);
+      const profileClause = updateProfile ? 'profile_id = ?, ' : '';
+      const values = [player, playerSlot, ...(updateProfile ? [profileId] : []), score, kind, safeId];
+      await this.sqlite.run(`UPDATE highscores SET player = ?, player_slot = ?, ${profileClause}score = ?, kind = COALESCE(?, kind) WHERE id = ?`, values);
       return;
     }
     if (this.isPostgres()) {
-      await this.pg.query('UPDATE highscores SET player = $1, player_slot = $2, score = $3 WHERE id = $4', [player, playerSlot, score, safeId]);
+      if (updateProfile) {
+        await this.pg.query('UPDATE highscores SET player = $1, player_slot = $2, profile_id = $3, score = $4, kind = COALESCE($5, kind) WHERE id = $6', [player, playerSlot, profileId, score, kind, safeId]);
+      } else {
+        await this.pg.query('UPDATE highscores SET player = $1, player_slot = $2, score = $3, kind = COALESCE($4, kind) WHERE id = $5', [player, playerSlot, score, kind, safeId]);
+      }
       return;
     }
-    await this.my.query('UPDATE highscores SET player = ?, player_slot = ?, score = ? WHERE id = ?', [player, playerSlot, score, safeId]);
+    const profileClause = updateProfile ? 'profile_id = ?, ' : '';
+    const values = [player, playerSlot, ...(updateProfile ? [profileId] : []), score, kind, safeId];
+    await this.my.query(`UPDATE highscores SET player = ?, player_slot = ?, ${profileClause}score = ?, kind = COALESCE(?, kind) WHERE id = ?`, values);
   }
 
   async clearManualHighscores() {

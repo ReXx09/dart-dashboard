@@ -665,6 +665,23 @@
       .focus-big-score { font-size: clamp(6rem, 8vw, 9rem); }
     }
   </style>
+  <style>
+    .focus-card.shanghai .focus-kachel:nth-child(2) > div {
+      container-type: size;
+      min-height: 0;
+      padding-top: 26px;
+    }
+    .focus-card.shanghai .focus-big-score {
+      font-size: min(45cqw, 88cqh);
+      line-height: .96;
+    }
+    .focus-card.shanghai .shanghai-word { font-size: min(27cqw, 74cqh); }
+    .focus-card.shanghai .shanghai-chance { font-size: min(40cqw, 64cqh); }
+    .shanghai-hint { display:block; text-align:center; color:#ffd166; font-size:clamp(13px,min(7cqw,14cqh),40px); }
+    .compact-players .score-card.shanghai .sc-score { font-size:clamp(16px,min(3.2vw,4vh),62px); white-space:nowrap; }
+    .compact-players .score-card.shanghai { min-width:0; gap:2px; }
+    .score-card.shanghai strong { color:#eee; font-size:clamp(13px,1.8vh,32px); }
+  </style>
 </head>
 <body>
   <!-- Winner Overlay -->
@@ -691,6 +708,8 @@
     <section class="compact-players" id="compactPlayers"></section>
     <div id="countdownDisplay" style="display:none;text-align:center;padding:6px;background:#1a1a1a;border:1px solid #e63946;border-radius:10px;color:#f4a261;font-weight:700;font-size:.9rem"></div>
   </main>
+  <script src="/shanghai.js"></script>
+  <script src="/daily-highscore-display.js?v=1"></script>
   <script>
     let liveState = null;
     let countdownTimer = null;
@@ -701,8 +720,10 @@
     let winnerOverlayKey = '';
     let eventEffects = null;
     let dailyHighscoreCache = null;
+    let dailyHighscoreLoading = false;
     let dailyDisplaySettings = { mode: 'alternate', intervalMs: 5000 };
     let dailyDisplayTimer = null;
+    let dailyRefreshTimer = null;
     let availableSoundFilesPromise = null;
     const tvAudioCache = new Map();
     let tvCurrentAudio = null;
@@ -1017,7 +1038,9 @@
       while (displayThrows.length < 3) displayThrows.push(null);
       const totalScored = p.totalScored || 0;
       const legStats = getLiveLegStats(p);
-      const aufnahmeScore = getPointsPerAufnahme(p);
+      const isShanghai = state.game.mode === 'shanghai';
+      const hint = isShanghai ? Shanghai.hint(p, state.game) : '';
+      const aufnahmeScore = isShanghai ? totalScored : getPointsPerAufnahme(p);
       const isElimination = state.game.mode === 'elimination';
       const modeLabel = getGameModeLabel(state && state.game && state.game.mode);
       const checkoutLabel = getFocusCheckoutLabel(state);
@@ -1034,10 +1057,10 @@
       }).join('');
 
       // Elimination: Punkte statt Rest anzeigen
-      const bigScoreLabel = isElimination ? 'Punkte' : 'Gesamt / Rest';
-      const bigScoreValue = isElimination ? totalScored : p.remaining;
+      const bigScoreLabel = isShanghai ? 'Aktuelles Ziel' : isElimination ? 'Punkte' : 'Gesamt / Rest';
+      const bigScoreValue = isShanghai ? Shanghai.target(p) : isElimination ? totalScored : p.remaining;
 
-      return '<div class="focus-card" style="--pc:' + escapeAttr(p.color || '#f4a261') + ';--pc-glow:' + colorToRgba(p.color || '#e63946', .18) + '">' +
+      return '<div class="focus-card' + (isShanghai ? ' shanghai' : '') + '" style="--pc:' + escapeAttr(p.color || '#f4a261') + ';--pc-glow:' + colorToRgba(p.color || '#e63946', .18) + '">' +
         '<div class="focus-player-line"><span class="focus-player-name">🎯 ' + escapeHtml(p.name) + '</span><span class="focus-match-details"><span class="match-type">' + escapeHtml(getFocusModeLabel(state).split(' · ')[0]) + '</span><span class="match-format">' + escapeHtml(getFocusModeLabel(state).split(' · ')[1] || '') + '</span></span><span class="focus-switch-timer"></span></div>' +
         '<div class="focus-kacheln">' +
           '<div class="focus-kachel">' +
@@ -1046,19 +1069,23 @@
           '</div>' +
           '<div class="focus-kachel">' +
             '<div>' +
-              '<h4>' + (isElimination ? 'Punkte' : 'Rest') + '</h4>' +
-              '<div class="focus-big-score">' + bigScoreValue + '</div>' +
+              '<h4>' + bigScoreLabel + '</h4>' +
+              '<div class="focus-big-score' + (hint ? ' shanghai-chance' : isShanghai && typeof bigScoreValue === 'string' ? ' shanghai-word' : '') + '">' + bigScoreValue + '</div>' +
+              (hint ? '<strong class="shanghai-hint">' + hint + ' zum Shanghai-Sieg</strong>' : '') +
             '</div>' +
             '<div>' +
-              '<h4>pro Aufnahme</h4>' +
+              '<h4>' + (isShanghai ? 'Gesamtpunkte' : 'pro Aufnahme') + '</h4>' +
               '<div class="focus-big-score">' + aufnahmeScore + '</div>' +
             '</div>' +
           '</div>' +
         '</div>' +
         '<div class="focus-summary">' +
+          (isShanghai ? '<div><span>Aufnahme</span><strong>+' + (p.currentRoundPoints || []).reduce((a,b) => a + b, 0) + '</strong></div>' +
+          '<div><span>Ziele</span><strong>' + throws.filter(d => d.points > 0).length + '/21</strong></div>' +
+          '<div><span>Pfeile übrig</span><strong>' + (3 - state.game.currentThrow) + '</strong></div>' :
           '<div><span>Schnitt</span><strong>' + legStats.legAverage + '</strong></div>' +
           '<div><span>Erster-9-AVG</span><strong>' + legStats.firstNineAverage + '</strong></div>' +
-          '<div><span>Checkout</span><strong>' + legStats.checkout + '</strong></div>' +
+          '<div><span>Checkout</span><strong>' + legStats.checkout + '</strong></div>') +
         '</div>' +
       '</div>';
     }
@@ -1181,7 +1208,7 @@
       const legAvg = turns > 0 ? (totalScored / turns * 3).toFixed(1) : '-';
       const isCricket = mode === 'cricket';
       const isElimination = mode === 'elimination';
-      const displayScore = isCricket ? (p.totalScored || 0) : (isElimination ? (p.totalScored || 0) : p.remaining);
+      const displayScore = mode === 'shanghai' ? 'Ziel ' + Shanghai.target(p) : isCricket ? (p.totalScored || 0) : (isElimination ? (p.totalScored || 0) : p.remaining);
       const shortName = (p.name || '').length > 8 ? (p.name || '').substring(0, 8) + '...' : (p.name || '');
 
       const playerColor = escapeAttr(p.color || '#f4a261');
@@ -1201,12 +1228,13 @@
         }).join('') + '</div>';
       }
       
-      return '<div class="score-card ' + (isCricket ? 'compact-cricket' : 'compact-non-cricket') + (crowded && isCricket ? ' compact-crowded' : '') + '" data-tv style="--pc:' + playerColor + '">' +
+      return '<div class="score-card ' + (mode === 'shanghai' ? 'shanghai ' : '') + (isCricket ? 'compact-cricket' : 'compact-non-cricket') + (crowded && isCricket ? ' compact-crowded' : '') + '" data-tv style="--pc:' + playerColor + '">' +
         '<div class="sc-color-bar" style="--pc:' + playerColor + '"></div>' +
         '<div class="sc-name">P' + p.slot + ' · ' + escapeHtml(shortName) + '</div>' +
         '<div class="sc-score">' + displayScore + '</div>' +
         (compactCricketHtml || (isCricket ? cricketGridHtml : '')) +
-        '<div class="sc-last-throws">' + displayThrows.map((pt) => '<span class="sc-throw-chip' + (pt === '-' ? ' empty' : '') + '">' + pt + '</span>').join('') + '</div>' +
+        (mode === 'shanghai' ? '<strong>' + totalScored + ' Punkte</strong>' :
+        '<div class="sc-last-throws">' + displayThrows.map((pt) => '<span class="sc-throw-chip' + (pt === '-' ? ' empty' : '') + '">' + pt + '</span>').join('') + '</div>') +
       '</div>';
     }
 
@@ -1229,7 +1257,13 @@
       const modeInfo = document.getElementById('topbarModeInfo');
       const checkoutInfo = document.getElementById('topbarCheckoutInfo');
       if (modeInfo) modeInfo.textContent = getGameModeLabel(state.game.mode);
-      if (checkoutInfo) checkoutInfo.textContent = getCheckoutRuleLabel(state.game.checkoutRule);
+      if (checkoutInfo) {
+        const current = state.players[state.game.activePlayer];
+        const hint = state.game.mode === 'shanghai' && current && Shanghai.hint(current, state.game);
+        checkoutInfo.textContent = state.game.mode === 'shanghai'
+          ? (hint ? 'Shanghai: ' + hint + ' (' + current.name + ')' : Shanghai.roundLabel(state.game))
+          : getCheckoutRuleLabel(state.game.checkoutRule);
+      }
       const activePlayer = state.game.activePlayer || 0;
       const mode = state.game.mode || '501';
       const active = state.players[activePlayer];
@@ -1289,7 +1323,12 @@
         ? state.players.find(p => Number(p.slot) === serverWinnerSlot)
         : null;
       let winner = null;
-      if (isElimination) {
+      if (mode === 'shanghai') {
+        if (state.game.status === 'leg-finished') {
+          const first = state.players.find(p => p.slot === state.lastAction?.winnerSlot);
+          if (first) winner = { ...first, name: state.lastAction.winner };
+        }
+      } else if (isElimination) {
         // Bei Elimination: Kein Check auf remaining === 0 (alle starten bei 0!)
         if (isLegFinished) {
           winner = serverWinner ||
@@ -1318,9 +1357,11 @@
       }
 
       if (hasOthers) {
-        const compactOrder = [...state.players]
-          .filter((_p, idx) => idx !== activePlayer)
-          .sort((a, b) => (Number(a.legs || 0) - Number(b.legs || 0)) || (Number(a.remaining || 0) - Number(b.remaining || 0)) || (Number(a.slot || 0) - Number(b.slot || 0)));
+        const compactOrder = mode === 'shanghai'
+          ? Shanghai.nextPlayers(state.players, activePlayer)
+          : [...state.players]
+              .filter((_p, idx) => idx !== activePlayer)
+              .sort((a, b) => (Number(a.legs || 0) - Number(b.legs || 0)) || (Number(a.remaining || 0) - Number(b.remaining || 0)) || (Number(a.slot || 0) - Number(b.slot || 0)));
         compactPlayers.innerHTML = compactOrder
           .map((p) => renderCompactPlayer(p, mode, state.players.length >= 5)).join('');
       } else {
@@ -1358,10 +1399,10 @@
       const title = isMatchComplete
         ? (isSingleGame ? 'SOLOSPIEL GEWONNEN' : (isCricket || isElimination || isGroupMatch ? 'BEGEGNUNG GEWONNEN' : 'DUELL GEWONNEN'))
         : (isCricket ? 'CRICKET GEWONNEN' : isElimination ? 'ELIMINATION GEWONNEN' : 'LEG GEWONNEN');
-      const subtitle = isCricket ? 'Cricket Punkte: ' + (winner.cricketPoints || 0) : isElimination ? 'Punkte: ' + (winner.totalScored || 0) : 'Checkout: ' + (checkoutValue || '-') + ' Punkte';
+      const subtitle = mode === 'shanghai' ? state.lastAction.shanghaiResult + ' · ' + winner.totalScored + ' Punkte' : isCricket ? 'Cricket Punkte: ' + (winner.cricketPoints || 0) : isElimination ? 'Punkte: ' + (winner.totalScored || 0) : 'Checkout: ' + (checkoutValue || '-') + ' Punkte';
       const modeStats = isCricket
         ? '<div class="winner-stat"><div class="winner-stat-label">Geschlossene Zahlen</div><div class="winner-stat-value">' + (winner.cricketClosed ? Object.values(winner.cricketClosed).filter(Boolean).length : 0) + '/7</div></div>'
-        : isElimination
+        : isElimination || mode === 'shanghai'
           ? '<div class="winner-stat"><div class="winner-stat-label">Aufnahmen</div><div class="winner-stat-value">' + Math.ceil(dartsThrown / 3) + '</div></div>'
           : '<div class="winner-stat"><div class="winner-stat-label">Checkout-Quote</div><div class="winner-stat-value">' + stats.checkout + '</div></div>';
 
@@ -1507,13 +1548,19 @@
 
     // ── Täglicher Höchstwert ──
     async function loadDailyHighscore() {
+      if (dailyHighscoreLoading) return;
+      dailyHighscoreLoading = true;
       try {
-        const r = await fetch('/api/highscores/daily');
-        if (!r.ok) return;
+        const r = await fetch('/api/highscores/daily?summary=1', { cache: 'no-store' });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
         const data = await r.json();
         dailyHighscoreCache = data;
         renderDailyHighscore(data);
-      } catch {}
+      } catch (error) {
+        console.error('[Tages-Highscore] Laden fehlgeschlagen:', error);
+      } finally {
+        dailyHighscoreLoading = false;
+      }
     }
     function renderDailyHighscore(data) {
       const el = document.getElementById('dailyHsDisplay');
@@ -1524,8 +1571,7 @@
         return;
       }
       el.style.display = '';
-      const showCheckout = mode === 'checkout' || (mode === 'alternate' && Math.floor(Date.now() / dailyDisplaySettings.intervalMs) % 2 === 0);
-      const best = showCheckout ? data && data.bestCheckout : data && data.best;
+      const { showCheckout, best } = selectDailyHighscore(data, dailyDisplaySettings, Date.now());
       const label = showCheckout ? 'Höchster Checkout' : 'Tages-Highscore';
       const playerName = String(best && best.player || '').trim().toLowerCase();
       const player = liveState && Array.isArray(liveState.players)
@@ -1548,7 +1594,11 @@
 
     function startDailyDisplayTimer() {
       if (dailyDisplayTimer) clearInterval(dailyDisplayTimer);
+      if (dailyRefreshTimer) clearInterval(dailyRefreshTimer);
       dailyDisplayTimer = setInterval(() => renderDailyHighscore(dailyHighscoreCache), 1000);
+      dailyRefreshTimer = setInterval(() => {
+        if (dailyDisplaySettings.mode !== 'off') loadDailyHighscore();
+      }, 15000);
     }
 
     // ── Bust / Audio ──
@@ -1609,10 +1659,14 @@
         gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.24);
         oscillator.connect(gain);
         gain.connect(ctx.destination);
+        oscillator.addEventListener('ended', () => {
+          ctx.close().catch(error => console.warn('[TV-Audio] AudioContext konnte nicht geschlossen werden:', error));
+        }, { once: true });
         oscillator.start(ctx.currentTime);
         oscillator.stop(ctx.currentTime + 0.25);
-        oscillator.addEventListener('ended', () => ctx.close());
-      } catch {}
+      } catch (error) {
+        console.warn('[TV-Audio] Cricket-Soundeffekt konnte nicht abgespielt werden:', error);
+      }
     }
 
     function playBustSound() {
@@ -1627,9 +1681,14 @@
         gain.gain.linearRampToValueAtTime(0, ctx.currentTime + 0.4);
         osc.connect(gain);
         gain.connect(ctx.destination);
+        osc.addEventListener('ended', () => {
+          ctx.close().catch(error => console.warn('[TV-Audio] AudioContext konnte nicht geschlossen werden:', error));
+        }, { once: true });
         osc.start(ctx.currentTime);
         osc.stop(ctx.currentTime + 0.4);
-      } catch {}
+      } catch (error) {
+        console.warn('[TV-Audio] Bust-Soundeffekt konnte nicht abgespielt werden:', error);
+      }
     }
 
     function playEliminationSound() {
@@ -1645,9 +1704,14 @@
         gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 1.2);
         osc.connect(gain);
         gain.connect(ctx.destination);
+        osc.addEventListener('ended', () => {
+          ctx.close().catch(error => console.warn('[TV-Audio] AudioContext konnte nicht geschlossen werden:', error));
+        }, { once: true });
         osc.start(ctx.currentTime);
         osc.stop(ctx.currentTime + 1.2);
-      } catch {}
+      } catch (error) {
+        console.warn('[TV-Audio] Elimination-Soundeffekt konnte nicht abgespielt werden:', error);
+      }
     }
 
     async function loadAll(retryAttempt = 0) {
@@ -1682,24 +1746,83 @@
     }
 
     (function() {
-      const sse = new EventSource('/api/events');
-      let reloadQueued = false;
-      sse.addEventListener('live-state', event => {
-        try {
-          const state = JSON.parse(event.data);
-          if (!state || !Array.isArray(state.players)) return;
-          liveState = state;
-          renderState(state);
-        } catch (error) { console.error('[SSE] Live-State konnte nicht verarbeitet werden:', error); }
-      });
-      sse.addEventListener('reload', () => {
-        if (reloadQueued) return;
-        reloadQueued = true;
-        setTimeout(() => {
-          reloadQueued = false;
-          loadAll().catch(() => {});
+      // Der Server pingt alle 20 s. Bleibt alles länger still, gilt die Verbindung als tot
+      // (z. B. halb-offene WLAN-Verbindung auf dem Fire TV) und wird neu aufgebaut.
+      const STALE_AFTER_MS = 50000;
+      let sse = null;
+      let lastActivity = Date.now();
+      let hasConnectedOnce = false;
+      let reconnectTimer = null;
+      let reconnectAttempts = 0;
+      let reloadTimer = null;
+      let reloadInFlight = false;
+      let reloadRequested = false;
+
+      function requestReload() {
+        reloadRequested = true;
+        if (reloadTimer || reloadInFlight) return;
+        reloadTimer = setTimeout(async () => {
+          reloadTimer = null;
+          if (!reloadRequested) return;
+          reloadRequested = false;
+          reloadInFlight = true;
+          try { await loadAll(); }
+          catch (_) { }
+          finally {
+            reloadInFlight = false;
+            if (reloadRequested) requestReload();
+          }
         }, 120);
+      }
+
+      function markActivity() { lastActivity = Date.now(); }
+
+      function scheduleReconnect() {
+        if (reconnectTimer) return;
+        reconnectAttempts++;
+        const delay = Math.min(30000, 1000 * Math.pow(2, reconnectAttempts - 1));
+        reconnectTimer = setTimeout(() => { reconnectTimer = null; connectSSE(); }, delay);
+      }
+
+      function connectSSE() {
+        if (sse) sse.close();
+        markActivity();
+        sse = new EventSource('/api/events');
+        sse.onopen = () => {
+          markActivity();
+          reconnectAttempts = 0;
+          // Während der Unterbrechung verpasste Live-State-Updates nachladen.
+          if (hasConnectedOnce) requestReload();
+          hasConnectedOnce = true;
+        };
+        sse.onmessage = markActivity;
+        sse.addEventListener('ping', markActivity);
+        sse.addEventListener('live-state', event => {
+          markActivity();
+          try {
+            const state = JSON.parse(event.data);
+            if (!state || !Array.isArray(state.players)) return;
+            liveState = state;
+            renderState(state);
+          } catch (error) { console.error('[SSE] Live-State konnte nicht verarbeitet werden:', error); }
+        });
+        sse.addEventListener('reload', () => { markActivity(); requestReload(); });
+        sse.onerror = () => {
+          if (sse.readyState === EventSource.CLOSED) scheduleReconnect();
+        };
+      }
+
+      setInterval(() => {
+        if (Date.now() - lastActivity < STALE_AFTER_MS || reconnectTimer) return;
+        console.warn('[SSE] Keine Daten seit ' + Math.round((Date.now() - lastActivity) / 1000) + ' s – baue Verbindung neu auf');
+        connectSSE();
+      }, 10000);
+
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') requestReload();
       });
+
+      connectSSE();
     })();
 
     loadAll();

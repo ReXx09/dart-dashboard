@@ -6,8 +6,9 @@ const http = require('http');
 const crypto = require('crypto');
 const { DataStore } = require('./db');
 const { aggregateDuelStats } = require('./lib/duel-stats');
-const { addDerivedMetrics, percentage, resolvePlayerIdentity } = require('./lib/highscore-overview');
+const { addDerivedMetrics, resolvePlayerIdentity } = require('./lib/highscore-overview');
 const { removeLatestThrow, correctLatestThrow, summarizePlayerThrows } = require('./lib/live-throws');
+const { assignParticipantSlots } = require('./lib/match-participants');
 const {
   GAME_MODES,
   CHECKOUT_RULES,
@@ -25,7 +26,9 @@ const {
 const {
   defaultPlayerCricketState,
   applyCricketHit,
-  checkCricketWin
+  checkCricketWin,
+  cricketRoundWinner,
+  cricketThrowDetails
 } = require('./modes/cricket');
 
 const DEFAULT_STATS_SEASON = String(process.env.DART_SEASON || '2026');
@@ -256,6 +259,10 @@ function flushLiveDetailWrites() {
 
 function isLiveLifecycleCurrent(generation) {
   return Number(generation) === liveLifecycleGeneration;
+}
+
+function isLiveGameRunning(state) {
+  return String(state?.game?.status || '') === 'running';
 }
 
 function broadcastReload() {
@@ -522,8 +529,8 @@ function getAdminSession(req) {
 
 function requireAdmin(req, res, next) {
   if (!isLocalOrPrivateAddress(req.socket.remoteAddress)) return res.status(403).json({ error: 'Admin-Zugriff nur aus dem lokalen Netz.' });
-  if (!getAdminPinHash()) return next();
   if (!adminAuthEnabled) return next();
+  if (!getAdminPinHash()) return res.status(503).json({ error: 'Admin-PIN ist nicht konfiguriert. Bitte den Installationsassistenten ausfuehren.' });
   if (!getAdminSession(req)) return res.status(401).json({ error: 'Admin-Anmeldung erforderlich.' });
   next();
 }
@@ -1570,12 +1577,12 @@ async function recordPlayerLegStats(player, state, options = {}) {
     const mode = state.game.mode || DEFAULT_MODE;
     const modeDef = GAME_MODES[mode] || GAME_MODES[DEFAULT_MODE];
     const isCricket = modeDef.type === 'cricket';
-    const checkout = isCricket || player.remaining !== 0
+    const checkout = modeDef.type !== 'x01' || player.remaining !== 0
       ? 0
       : Math.min(170, Number(player.lastCheckoutValue || 0));
     
     // Record leg in history
-    const won = player.remaining === 0 ? 1 : 0;
+    const won = state.game.mode === 'shanghai' ? Number(state.lastAction?.winnerSlots?.includes(player.slot)) : Number(player.remaining === 0);
     await dataStore.recordLegHistory(player.slot, legAvg, checkout, won, dartsThrawn, statsSeason, state.game?.duelId || null, mode);
 
     // Update player stats
@@ -1732,6 +1739,23 @@ function queueCompletedLegStats(state, winner, generation = liveLifecycleGenerat
   return liveCompletionQueue;
 }
 
+// Shared Shanghai wins have no single winner_slot. Only the players who
+// reached the match threshold in the final leg share the match win.
+function wonCompletedMatch(duel, slot) {
+  if (Number(duel.winner_slot) > 0) return Number(duel.winner_slot) === slot;
+  if (duel.mode !== 'shanghai' || duel.status !== 'finished') return false;
+  const wins = new Map();
+  for (const leg of duel.legs || []) {
+    for (const player of leg.players || []) {
+      if (Number(player.won)) {
+        const id = Number(player.player_slot);
+        wins.set(id, (wins.get(id) || 0) + 1);
+      }
+    }
+  }
+  return wins.has(slot) && wins.get(slot) === Math.max(...wins.values());
+}
+
 async function recordCompletedDuelPlayerStats(duel) {
   const usesCurrentCheckoutStats = Number(duel.checkout_stats_version || 1) >= 2;
   const checkoutRule = ['single', 'double', 'master'].includes(String(duel.checkout_rule || '').toLowerCase())
@@ -1742,7 +1766,7 @@ async function recordCompletedDuelPlayerStats(duel) {
   for (const player of duel.players || []) {
     bySlot.set(Number(player.player_slot), {
       playerId: Number(player.player_slot), legs: 0, wins: 0, darts: 0, scored: 0,
-      firstNine: [], count180: 0, count171plus: 0, count140plus: 0, count100plus: 0,
+      bestTurn: 0, firstNine: [], count180: 0, count171plus: 0, count140plus: 0, count100plus: 0,
       checkoutAttempts: 0, checkoutSuccess: 0, highestCheckout: 0, checkouts: { single: [0, 0, 0], double: [0, 0, 0], master: [0, 0, 0] }
     });
   }
@@ -1754,6 +1778,7 @@ async function recordCompletedDuelPlayerStats(duel) {
       row.wins += Number(player.won || 0);
       row.darts += Number(player.darts || 0);
       row.scored += Number(player.scored || 0);
+      row.bestTurn = Math.max(row.bestTurn, Number(player.best_turn || 0));
       if (Number(player.first_nine_avg || 0) > 0) row.firstNine.push(Number(player.first_nine_avg));
       row.count180 += Number(player.count_180 || 0);
       row.count171plus += Number(player.count_171plus || 0);
@@ -1779,11 +1804,12 @@ async function recordCompletedDuelPlayerStats(duel) {
     const firstNineSamples = previousFirstNineSamples + row.firstNine.length;
     const updates = {
       games_played: Number(current.games_played || 0) + 1,
-      games_won: Number(current.games_won || 0) + (Number(duel.winner_slot) === row.playerId ? 1 : 0),
+      games_won: Number(current.games_won || 0) + (wonCompletedMatch(duel, row.playerId) ? 1 : 0),
       legs_played: previousLegs + row.legs,
       legs_won: Number(current.legs_won || 0) + row.wins,
       total_darts: Number(current.total_darts || 0) + row.darts,
       total_scored: Number(current.total_scored || 0) + row.scored,
+      max_score: Math.max(Number(current.max_score || 0), row.bestTurn),
       highest_leg_avg: Math.max(Number(current.highest_leg_avg || 0), ...((duel.legs || []).flatMap(leg => (leg.players || []).filter(player => Number(player.player_slot) === row.playerId).map(player => Number(player.average || 0))))),
       avg_first9: firstNineSamples > 0 ? firstNineTotal / firstNineSamples : 0,
       first_nine_total: firstNineTotal,
@@ -1814,6 +1840,11 @@ async function recordDuelLegIfActive(state, winner) {
   const duelId = Number(state.game?.duelId || 0);
   const mode = String(state.game?.mode || '');
   if (!duelId || !GAME_MODES[mode]) return;
+  let startedAt = Number(state.game.startedAt || 0);
+  if (!startedAt) {
+    const duel = await dataStore.getDuel(duelId);
+    if (duel && Number(duel.total_legs || 0) === 0) startedAt = Number(duel.started_at || 0);
+  }
   const players = (Array.isArray(state.players) ? state.players : []).map(player => {
     const throwSummary = summarizePlayerThrows(player);
     return {
@@ -1828,7 +1859,9 @@ async function recordDuelLegIfActive(state, winner) {
       count60plus: throwSummary.count60plus,
       count80plus: throwSummary.count80plus,
       count100plus: throwSummary.count100plus,
+      count120plus: throwSummary.count120plus,
       count140plus: throwSummary.count140plus,
+      count160plus: throwSummary.count160plus,
       count171plus: throwSummary.count171plus,
       count180: throwSummary.count180,
       checkoutAttempts: player.checkoutAttempts,
@@ -1844,8 +1877,9 @@ async function recordDuelLegIfActive(state, winner) {
   await dataStore.recordDuelLeg({
     duelId,
     mode,
-    winnerSlot: winner.slot,
-    startedAt: Number(state.game.startedAt || Date.now()),
+    winnerSlot: mode === 'shanghai' && state.lastAction?.winnerSlots?.length > 1 ? null : winner.slot,
+    winnerSlots: mode === 'shanghai' ? state.lastAction?.winnerSlots : undefined,
+    startedAt: startedAt || Date.now(),
     players,
     eliminationEvents: mode === 'elimination' ? (Array.isArray(state.eliminationEvents) ? state.eliminationEvents : []) : [],
     matchComplete
@@ -1861,6 +1895,65 @@ function cancelScheduledAutoAdvance() {
   autoAdvanceToken += 1;
   if (autoAdvanceTimer) clearTimeout(autoAdvanceTimer);
   autoAdvanceTimer = null;
+}
+
+const Shanghai = require('./public/shanghai');
+
+function finishShanghai(state, boundary, source, generation = liveLifecycleGeneration) {
+  if (state.game.mode !== 'shanghai' || !isLiveGameRunning(state)) return false;
+  const result = Shanghai.winners(state, boundary);
+  if (!result) return false;
+
+  // A tournament bracket needs a single player to advance.
+  if (result.players.length > 1 && state.game.tournamentId) return false;
+  const slots = result.players.map(p => p.slot);
+  const names = result.players.map(p => p.name).join(' & ');
+  const reason = slots.length > 1 ? 'Geteilter Sieg' : result.reason;
+  state.game.status = 'leg-finished';
+  state.lastAction = {
+    ...state.lastAction, winner: names, winnerSlot: slots[0], winnerSlots: slots,
+    shanghaiResult: reason, autoAdvancePending: false
+  };
+  for (const player of result.players) {
+    player.legs = Number(player.legs || 0) + 1;
+    queueLiveDetailWrite(() => addHighscore(player.name, player.totalScored, {
+      kind: 'shanghai', legWin: true, source, gameMode: 'shanghai',
+      duelId: state.game.duelId, playerSlot: player.slot
+    }), 'Leg-Highscore');
+  }
+  const winner = result.players.reduce((best, p) => p.legs > best.legs ? p : best);
+  queueCompletedLegStats(state, winner, generation);
+  return true;
+}
+
+function finishCricketLeg(state, winner, source, generation) {
+  winner.legs = Number(winner.legs || 0) + 1;
+  state.game.status = 'leg-finished';
+  state.lastAction.cricketWin = true;
+  state.lastAction.winner = winner.name;
+  state.lastAction.winnerSlot = winner.slot;
+  queueLiveDetailWrite(
+    () => addHighscore(winner.name, winner.cricketPoints || 0, {
+      kind: 'cricket', legWin: true, source, gameMode: state.game.mode,
+      duelId: state.game.duelId, playerSlot: winner.slot
+    }),
+    'Leg-Highscore'
+  );
+  queueCompletedLegStats(state, winner, generation);
+}
+
+function finishRoundIfNeeded(state, source, generation = liveLifecycleGeneration) {
+  if (state.game.mode === 'shanghai') {
+    const next = (state.game.activePlayer + 1) % state.players.length;
+    return finishShanghai(state, isRoundBoundary(state, next), source, generation);
+  }
+  if (state.game.mode !== 'cricket' || !isLiveGameRunning(state)) return false;
+  const nextIndex = (state.game.activePlayer + 1) % state.players.length;
+  if (!isRoundBoundary(state, nextIndex)) return false;
+  const winner = cricketRoundWinner(state.players, state.game.throwRound);
+  if (!winner) return false;
+  finishCricketLeg(state, winner, source, generation);
+  return true;
 }
 
 function finishEliminationIfComplete(state) {
@@ -1967,8 +2060,9 @@ async function advanceAfterBust(state, player, source) {
   scheduleAutoAdvance(state, source, delayMs);
 }
 
-async function advanceAfterThreeThrows(state, player, source) {
+async function advanceAfterThreeThrows(state, player, source, generation) {
   if (state.game.status === 'leg-finished' || state.game.currentThrow < 3) return;
+  if (finishRoundIfNeeded(state, source, generation)) return;
   const playersInLeg = Array.isArray(state.players) ? state.players.length : 0;
   const isSinglePlayerLeg = playersInLeg <= 1;
   const delayMs = isSinglePlayerLeg
@@ -1992,13 +2086,13 @@ async function advanceAfterThreeThrows(state, player, source) {
 
 async function applyArduinoThrowFromChannel(channel, evt = {}, generation = liveLifecycleGeneration) {
   if (!isLiveLifecycleCurrent(generation)) return { ok: false, reason: 'stale-lifecycle' };
-  const value = dartValueFromChannel(channel);
+  let value = dartValueFromChannel(channel);
   if (value == null) return { ok: false, reason: 'unknown-channel', channel: formatChannel(channel) };
 
   const state = await getLiveState();
   if (!isLiveLifecycleCurrent(generation)) return { ok: false, reason: 'stale-lifecycle' };
   if (!Array.isArray(state.players) || state.players.length === 0) return { ok: false, reason: 'no-players' };
-  if (state.game.status === 'leg-finished') return { ok: false, reason: 'leg-finished' };
+  if (!isLiveGameRunning(state)) return { ok: false, reason: state.game.status === 'leg-finished' ? 'leg-finished' : 'game-not-running' };
   if (state.lastAction && state.lastAction.autoAdvancePending) return { ok: false, reason: 'auto-advance-pending' };
 
   const targetIndex = Number.isInteger(state.game.activePlayer) ? state.game.activePlayer : 0;
@@ -2010,8 +2104,10 @@ async function applyArduinoThrowFromChannel(channel, evt = {}, generation = live
   const isCricket = modeDef.type === 'cricket';
   const isElimination = modeDef.type === 'elimination';
   const checkoutRule = state.game.checkoutRule || DEFAULT_CHECKOUT_RULE;
+  const throwSegment = evt.segment || codeToSegment(evt.code) ||
+    (mode === 'shanghai' && value <= 20 ? (value ? 'S' + value : 'MISS') : pointsToSegment(value)) || 'MISS';
   const checkoutSegment = evt.segment || codeToSegment(evt.code) || null;
-  const checkoutAttempt = !isCricket && !isElimination && isCheckoutAttempt(player.remaining, checkoutRule);
+  const checkoutAttempt = modeDef.type === 'x01' && isCheckoutAttempt(player.remaining, checkoutRule);
   if (checkoutAttempt) {
     player.checkoutAttempts = Number(player.checkoutAttempts || 0) + 1;
     getCheckoutRuleStats(player, checkoutRule).attempts += 1;
@@ -2033,7 +2129,10 @@ async function applyArduinoThrowFromChannel(channel, evt = {}, generation = live
       cricketPointsAwarded = applyCricketHit(player, state.players, cricketNum, hitCount);
     }
   } else {
-    if (isElimination) {
+    if (mode === 'shanghai') {
+      value = Shanghai.score(player, throwSegment);
+      player.totalScored += value;
+    } else if (isElimination) {
       const eliminationThrow = applyEliminationThrow(state, player, value);
       bust = eliminationThrow.bust;
       eliminationAction = eliminationThrow.eliminationAction;
@@ -2054,7 +2153,6 @@ async function applyArduinoThrowFromChannel(channel, evt = {}, generation = live
   player.currentRoundPoints.push(value);
 
   if (!Array.isArray(player.throws)) player.throws = [];
-  const throwSegment = evt.segment || codeToSegment(evt.code) || pointsToSegment(value) || 'MISS';
   const thrownAt = Date.now();
   player.throws.push({
     points: value,
@@ -2095,7 +2193,7 @@ async function applyArduinoThrowFromChannel(channel, evt = {}, generation = live
   };
   if (eliminationAction) Object.assign(state.lastAction, eliminationAction);
 
-  if (!isCricket && !isElimination && player.remaining === 0) {
+  if (modeDef.type === 'x01' && player.remaining === 0) {
     player.lastCheckoutValue = getCheckoutValue(player, remainingBeforeThrow);
     player.checkoutSuccess = Number(player.checkoutSuccess || 0) + 1;
     const ruleStats = getCheckoutRuleStats(player, checkoutRule);
@@ -2112,16 +2210,7 @@ async function applyArduinoThrowFromChannel(channel, evt = {}, generation = live
     );
     queueCompletedLegStats(state, player, generation);
   } else if (isCricket && checkCricketWin(player, state.players)) {
-    player.legs = Math.max(0, Number(player.legs || 0)) + 1;
-    state.game.status = 'leg-finished';
-    state.lastAction.cricketWin = true;
-    state.lastAction.winner = player.name;
-    state.lastAction.winnerSlot = player.slot;
-    queueLiveDetailWrite(
-      () => addHighscore(player.name, player.cricketPoints || 0, { kind: 'cricket', legWin: true, source: 'arduino', gameMode: mode, duelId: state.game.duelId, playerSlot: player.slot }),
-      'Leg-Highscore'
-    );
-    queueCompletedLegStats(state, player, generation);
+    finishCricketLeg(state, player, 'arduino', generation);
   } else if (isElimination && checkEliminationWin(state)) {
     const winner = getEliminationWinner(state);
     if (winner) {
@@ -2143,7 +2232,7 @@ async function applyArduinoThrowFromChannel(channel, evt = {}, generation = live
   if (bust && state.game.status !== 'leg-finished') {
     await advanceAfterBust(state, player, 'arduino');
   } else if (state.game.status !== 'leg-finished' && state.game.currentThrow >= 3) {
-    await advanceAfterThreeThrows(state, player, 'arduino');
+    await advanceAfterThreeThrows(state, player, 'arduino', generation);
   }
 
   if (!isLiveLifecycleCurrent(generation)) return { ok: false, reason: 'stale-lifecycle' };
@@ -2157,7 +2246,7 @@ async function applyArduinoMiss(evt = {}, reason = 'timeout', generation = liveL
   const state = await getLiveState();
   if (!isLiveLifecycleCurrent(generation)) return { ok: false, reason: 'stale-lifecycle' };
   if (!Array.isArray(state.players) || state.players.length === 0) return { ok: false, reason: 'no-players' };
-  if (state.game.status === 'leg-finished') return { ok: false, reason: 'leg-finished' };
+  if (!isLiveGameRunning(state)) return { ok: false, reason: state.game.status === 'leg-finished' ? 'leg-finished' : 'game-not-running' };
   if (state.lastAction && state.lastAction.autoAdvancePending) return { ok: false, reason: 'auto-advance-pending' };
 
   const targetIndex = Number.isInteger(state.game.activePlayer) ? state.game.activePlayer : 0;
@@ -2205,7 +2294,7 @@ async function applyArduinoMiss(evt = {}, reason = 'timeout', generation = liveL
   await addTurnScoreHighscoreIfNeeded(player, state, 'arduino-miss');
 
   if (state.game.currentThrow >= 3) {
-    await advanceAfterThreeThrows(state, player, 'arduino-miss');
+    await advanceAfterThreeThrows(state, player, 'arduino-miss', generation);
   }
 
   if (!isLiveLifecycleCurrent(generation)) return { ok: false, reason: 'stale-lifecycle' };
@@ -2353,7 +2442,7 @@ async function applyArduinoThrowFromMatrix(hit, generation = liveLifecycleGenera
   const hasCode = Number.isFinite(rawCode) && rawCode >= 0 && rawCode <= 999;
   const hasPoints = Number.isFinite(rawPoints) && rawPoints >= 0 && rawPoints <= 180;
   const decodedCodeValue = hasCode ? codeToPoints(rawCode) : null;
-  const value = decodedCodeValue !== null && (decodedCodeValue > 0 || rawCode === 0)
+  let value = decodedCodeValue !== null && (decodedCodeValue > 0 || rawCode === 0)
     ? decodedCodeValue
     : (hasPoints ? rawPoints : null);
   if (value === null) return { ok: false, reason: 'invalid-points', hit };
@@ -2361,7 +2450,7 @@ async function applyArduinoThrowFromMatrix(hit, generation = liveLifecycleGenera
   const state = await getLiveState();
   if (!isLiveLifecycleCurrent(generation)) return { ok: false, reason: 'stale-lifecycle' };
   if (!Array.isArray(state.players) || state.players.length === 0) return { ok: false, reason: 'no-players' };
-  if (state.game.status === 'leg-finished') return { ok: false, reason: 'leg-finished' };
+  if (!isLiveGameRunning(state)) return { ok: false, reason: state.game.status === 'leg-finished' ? 'leg-finished' : 'game-not-running' };
   if (state.lastAction && state.lastAction.autoAdvancePending) return { ok: false, reason: 'auto-advance-pending' };
 
   const targetIndex = Number.isInteger(state.game.activePlayer) ? state.game.activePlayer : 0;
@@ -2373,9 +2462,9 @@ async function applyArduinoThrowFromMatrix(hit, generation = liveLifecycleGenera
   const isCricket = modeDef.type === 'cricket';
   const isElimination = modeDef.type === 'elimination';
   const checkoutRule = state.game.checkoutRule || DEFAULT_CHECKOUT_RULE;
-  const throwSegment = codeToSegment(hit.code) || pointsToSegment(value) || 'MISS';
+  const throwSegment = codeToSegment(hit.code) || (mode === 'shanghai' ? 'MISS' : pointsToSegment(value)) || 'MISS';
   const checkoutSegment = codeToSegment(hit.code) || pointsToSegment(value);
-  const checkoutAttempt = !isCricket && !isElimination && isCheckoutAttempt(player.remaining, checkoutRule);
+  const checkoutAttempt = modeDef.type === 'x01' && isCheckoutAttempt(player.remaining, checkoutRule);
   if (checkoutAttempt) {
     player.checkoutAttempts = Number(player.checkoutAttempts || 0) + 1;
     getCheckoutRuleStats(player, checkoutRule).attempts += 1;
@@ -2393,7 +2482,10 @@ async function applyArduinoThrowFromMatrix(hit, generation = liveLifecycleGenera
       cricketPointsAwarded = applyCricketHit(player, state.players, cricketNum, hitCount);
     }
   } else {
-    if (isElimination) {
+    if (mode === 'shanghai') {
+      value = Shanghai.score(player, throwSegment);
+      player.totalScored += value;
+    } else if (isElimination) {
       const eliminationThrow = applyEliminationThrow(state, player, value);
       bust = eliminationThrow.bust;
       eliminationAction = eliminationThrow.eliminationAction;
@@ -2458,7 +2550,7 @@ async function applyArduinoThrowFromMatrix(hit, generation = liveLifecycleGenera
   };
   if (eliminationAction) Object.assign(state.lastAction, eliminationAction);
 
-  if (!isCricket && !isElimination && player.remaining === 0) {
+  if (modeDef.type === 'x01' && player.remaining === 0) {
     player.lastCheckoutValue = getCheckoutValue(player, remainingBeforeThrow);
     player.checkoutSuccess = Number(player.checkoutSuccess || 0) + 1;
     const ruleStats = getCheckoutRuleStats(player, checkoutRule);
@@ -2475,16 +2567,7 @@ async function applyArduinoThrowFromMatrix(hit, generation = liveLifecycleGenera
     );
     queueCompletedLegStats(state, player, generation);
   } else if (isCricket && checkCricketWin(player, state.players)) {
-    player.legs = Math.max(0, Number(player.legs || 0)) + 1;
-    state.game.status = 'leg-finished';
-    state.lastAction.cricketWin = true;
-    state.lastAction.winner = player.name;
-    state.lastAction.winnerSlot = player.slot;
-    queueLiveDetailWrite(
-      () => addHighscore(player.name, player.cricketPoints || 0, { kind: 'cricket', legWin: true, source: 'arduino-matrix', gameMode: mode, duelId: state.game.duelId, playerSlot: player.slot }),
-      'Leg-Highscore'
-    );
-    queueCompletedLegStats(state, player, generation);
+    finishCricketLeg(state, player, 'arduino-matrix', generation);
   } else if (isElimination && checkEliminationWin(state)) {
     const winner = getEliminationWinner(state);
     if (winner) {
@@ -2506,7 +2589,7 @@ async function applyArduinoThrowFromMatrix(hit, generation = liveLifecycleGenera
   if (bust && state.game.status !== 'leg-finished') {
     await advanceAfterBust(state, player, 'arduino-matrix');
   } else if (state.game.status !== 'leg-finished' && state.game.currentThrow >= 3) {
-    await advanceAfterThreeThrows(state, player, 'arduino-matrix');
+    await advanceAfterThreeThrows(state, player, 'arduino-matrix', generation);
   }
 
   if (!isLiveLifecycleCurrent(generation)) return { ok: false, reason: 'stale-lifecycle' };
@@ -2602,6 +2685,13 @@ function parseArduinoLine(line) {
         const state = await getLiveState();
         if (!isLiveLifecycleCurrent(taskGeneration)) return null;
         if (!Array.isArray(state.players) || state.players.length === 0) return;
+      if (!isLiveGameRunning(state)) return;
+        if (finishRoundIfNeeded(state, 'player-switch-btn', taskGeneration)) {
+          cancelScheduledAutoAdvance();
+          const saved = await saveLiveState(state);
+          broadcastLiveState(saved);
+          return;
+        }
         const nextIdx = (state.game.activePlayer + 1) % state.players.length;
         state.game.activePlayer = nextIdx;
         state.game.currentThrow = 0;
@@ -2931,19 +3021,25 @@ function chooseStartingPlayer(players) {
   return { index, slot: Number(players[index].slot) };
 }
 
-async function defaultLiveState(mode, selectedPlayerSlots = null) {
+async function defaultLiveState(mode, selectedPlayerSlots = null, options = {}) {
   const m = mode || DEFAULT_MODE;
   const active = await getActivePlayersForLive();
   const selected = Array.isArray(selectedPlayerSlots)
     ? active.filter(player => selectedPlayerSlots.includes(Number(player.slot)))
     : active;
+  if (options.keepOrder && Array.isArray(selectedPlayerSlots)) {
+    const position = slot => selectedPlayerSlots.map(Number).indexOf(Number(slot));
+    selected.sort((a, b) => position(a.slot) - position(b.slot));
+  }
   const fallbackPlayers = selected.length > 0
     ? selected
     : active.length > 0
       ? active
       : [{ slot: 1, name: 'Spieler 1', color: '#e63946' }, { slot: 2, name: 'Spieler 2', color: '#f4a261' }];
   const startScore = getStartScoreForMode(m);
-  const startingPlayer = chooseStartingPlayer(fallbackPlayers);
+  const startingPlayer = options.keepOrder && selected.length > 0
+    ? { index: 0, slot: Number(fallbackPlayers[0].slot) }
+    : chooseStartingPlayer(fallbackPlayers);
 
   return {
     game: { mode: m, checkoutRule: DEFAULT_CHECKOUT_RULE, status: 'idle', startedAt: null, updatedAt: Date.now(), activePlayer: startingPlayer.index, startingPlayerSlot: startingPlayer.slot, throwRound: 1, currentThrow: 0, duelId: null, selectedPlayerSlots: fallbackPlayers.map(player => Number(player.slot)) },
@@ -2984,15 +3080,30 @@ function getTurnScoreHighscoreKind(score) {
   return null;
 }
 
-async function addTurnScoreHighscoreIfNeeded(player, state, source = 'live') {
-  if (!Array.isArray(player.currentRoundPoints) || player.currentRoundPoints.length !== 3 || player.turnScoreRecorded) return;
+function getTurnScoreHighscore(player) {
+  if (!Array.isArray(player?.currentRoundPoints) || player.currentRoundPoints.length !== 3) return null;
   const turnScore = player.currentRoundPoints.reduce((sum, points) => sum + (Number(points) || 0), 0);
   const kind = getTurnScoreHighscoreKind(turnScore);
-  if (!kind) return;
+  return kind ? { turnScore, kind } : null;
+}
+
+function buildDuelHighscoreEventKey(duelId, legNumber, playerSlot, kind, score, turnId) {
+  return ['duel', duelId, legNumber, playerSlot, kind || 'score', score, turnId || ''].join(':');
+}
+
+async function addTurnScoreHighscoreIfNeeded(player, state, source = 'live') {
+  if (state.game.mode === 'shanghai' || player.turnScoreRecorded) return;
+  const turnHighscore = getTurnScoreHighscore(player);
+  if (!turnHighscore) return;
+  const { turnScore, kind } = turnHighscore;
 
   player.turnScoreRecorded = true;
+  // Werte jetzt festhalten: Der Schreibauftrag läuft verzögert, ein sofortiger Spielerwechsel würde turnId sonst erhöhen
+  // und Undo/Korrektur fänden den Eintrag nicht mehr.
+  const meta = { kind, source, gameMode: state.game.mode, duelId: state.game.duelId, playerSlot: player.slot, turnId: state.game.turnId };
+  const playerName = player.name;
   queueLiveDetailWrite(
-    () => addHighscore(player.name, turnScore, { kind, source, gameMode: state.game.mode, duelId: state.game.duelId, playerSlot: player.slot, turnId: state.game.turnId }),
+    () => addHighscore(playerName, turnScore, meta),
     'Turn-Highscore'
   );
 }
@@ -3161,7 +3272,13 @@ function resetLiveState(carryLegs = false, modeOverride, sourceState = null) {
     currentRoundPoints: [],
     ...defaultPlayerCricketState(mode)
   }));
-  const startingPlayer = chooseStartingPlayer(players);
+  let startingPlayer = chooseStartingPlayer(players);
+  // Feste Wurfreihenfolge: Anwurf wechselt pro Leg reihum.
+  if (carryLegs && sourceState?.game?.playerOrder === 'fixed' && players.length > 0) {
+    const previousIndex = players.findIndex(player => Number(player.slot) === Number(sourceState.game.startingPlayerSlot));
+    const index = previousIndex >= 0 ? (previousIndex + 1) % players.length : 0;
+    startingPlayer = { index, slot: Number(players[index].slot) };
+  }
 
   return {
     game: {
@@ -3235,7 +3352,11 @@ async function getLiveState() {
       mergedPlayers.push(sanitizePlayerState(player, player));
   });
 
-  mergedPlayers.sort((a, b) => Number(a.slot || 0) - Number(b.slot || 0));
+  const orderIndex = slot => {
+    const index = selectedPlayerSlots.indexOf(Number(slot));
+    return index >= 0 ? index : 1000 + Number(slot || 0);
+  };
+  mergedPlayers.sort((a, b) => orderIndex(a.slot) - orderIndex(b.slot));
 
   const state = {
     game: {
@@ -3252,6 +3373,7 @@ async function getLiveState() {
       duelId: Number(saved.game?.duelId || 0) || null,
       selectedPlayerSlots: mergedPlayers.map(player => Number(player.slot)),
       matchType: String(saved.game?.matchType || ''),
+      playerOrder: saved.game?.playerOrder === 'fixed' ? 'fixed' : '',
       bestOf: Math.max(1, Number(saved.game?.bestOf || 1)),
       legsToWin: Math.max(1, Number(saved.game?.legsToWin || 1)),
       tournamentName: String(saved.game?.tournamentName || ''),
@@ -3279,7 +3401,7 @@ async function saveLiveState(state, options = {}) {
 }
 
 async function getHighscores(gameMode = '', options = {}) {
-  return dataStore.getHighscores(500, gameMode, options.includeActive === true);
+  return dataStore.getHighscores(options.limit || 500, gameMode, options.includeActive === true, options.fromTs ?? null);
 }
 
 async function addHighscore(playerName, score, meta = {}) {
@@ -3296,7 +3418,7 @@ async function addHighscore(playerName, score, meta = {}) {
   if (!eventKey && duelId && playerSlot) {
     const duel = await dataStore.getDuel(duelId);
     const legNumber = Number(duel?.total_legs || 0) + 1;
-    eventKey = ['duel', duelId, legNumber, playerSlot, meta.kind || 'score', safeScore, meta.turnId || ''].join(':');
+    eventKey = buildDuelHighscoreEventKey(duelId, legNumber, playerSlot, meta.kind, safeScore, meta.turnId);
   }
   await dataStore.addHighscore({ player: safeName, score: safeScore, ts: Date.now(), legWin: !!meta.legWin, gameMode: meta.gameMode || meta.mode || DEFAULT_MODE, ...meta, playerSlot, eventKey });
 }
@@ -3485,16 +3607,19 @@ app.post('/api/live/start', async (req, res) => {
   if (!CHECKOUT_RULES[checkoutRule]) return res.status(400).json({ error: `Unbekannte Finish-Regel: ${checkoutRule}` });
   if (slots.length < 1 || slots.length > 8) return res.status(400).json({ error: 'Bitte 1 bis 8 Spieler auswählen.' });
   try {
+    const availableSlots = new Set((await getActivePlayersForLive()).map(player => Number(player.slot)));
+    if (slots.some(slot => !availableSlots.has(slot))) return res.status(400).json({ error: 'Auswahl enthält keinen aktiven Spieler.' });
     const currentState = await getLiveState();
+    invalidateLiveLifecycle();
+    await liveCompletionQueue;
+    await flushLiveDetailWrites();
     if (Number(currentState.game?.duelId || 0) > 0) {
       const currentDuel = await dataStore.getDuel(currentState.game.duelId);
       if (currentDuel && currentDuel.status === 'active') await dataStore.cancelDuel(currentDuel.id);
     }
-    const availableSlots = new Set((await getActivePlayersForLive()).map(player => Number(player.slot)));
-    if (slots.some(slot => !availableSlots.has(slot))) return res.status(400).json({ error: 'Auswahl enthält keinen aktiven Spieler.' });
-    invalidateLiveLifecycle();
     const fresh = await defaultLiveState(mode, slots);
     fresh.game.status = 'running';
+    fresh.game.startedAt = Date.now();
     fresh.game.checkoutRule = checkoutRule;
     savedLiveMode = mode;
     savedCheckoutRule = checkoutRule;
@@ -3537,6 +3662,21 @@ app.get('/api/seasons', async (_req, res) => {
 
 app.put('/api/players', requireLocalNetwork, async (req, res) => {
   if (!Array.isArray(req.body)) return res.status(400).json({ error: 'Array erwartet' });
+  // Ein Profil darf nur in einem Slot stehen, sonst landen Würfe zweier Slots auf demselben Profil.
+  const slotByProfile = new Map();
+  for (const player of req.body) {
+    const profileId = Number(player?.profileId || 0);
+    if (profileId <= 0) continue;
+    if (slotByProfile.has(profileId)) {
+      return res.status(409).json({
+        error: `Das Profil „${String(player.name || profileId)}“ ist bereits Slot ${slotByProfile.get(profileId)} zugewiesen.`,
+        code: 'PROFILE_IN_MULTIPLE_SLOTS',
+        profileId,
+        slots: [slotByProfile.get(profileId), Number(player.slot || 0)]
+      });
+    }
+    slotByProfile.set(profileId, Number(player.slot || 0));
+  }
   try {
     await savePlayers(req.body);
     broadcastReload();
@@ -3569,13 +3709,30 @@ app.get('/api/profiles', async (_req, res) => {
   catch (err) { res.status(500).json({ error: 'Profile konnten nicht geladen werden: ' + err.message }); }
 });
 
+app.get('/api/profiles/usage', async (_req, res) => {
+  try { res.json(Object.fromEntries(await dataStore.getProfileUsage())); }
+  catch (err) { res.status(500).json({ error: 'Profil-Daten konnten nicht geladen werden: ' + err.message }); }
+});
+
 app.put('/api/profiles', requireLocalNetwork, async (req, res) => {
   if (!Array.isArray(req.body)) return res.status(400).json({ error: 'Array erwartet' });
   try {
-    await dataStore.saveProfiles(req.body);
-    res.json({ ok: true });
+    const savedIds = await dataStore.saveProfiles(req.body);
+    res.json({ ok: true, savedIds, profiles: await dataStore.getProfiles() });
   } catch (err) {
+    if (err.code === 'PROFILE_NAME_EXISTS') return res.status(409).json({ error: err.message, code: err.code });
     res.status(500).json({ error: 'Profile konnten nicht gespeichert werden: ' + err.message });
+  }
+});
+
+app.delete('/api/profiles/:id', requireLocalNetwork, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Ungültige Profil-ID.' });
+  try {
+    if (!await dataStore.deleteProfile(id)) return res.status(404).json({ error: 'Profil nicht gefunden.' });
+    res.json({ ok: true, profiles: await dataStore.getProfiles() });
+  } catch (err) {
+    res.status(500).json({ error: 'Profil konnte nicht gelöscht werden: ' + err.message });
   }
 });
 
@@ -3663,7 +3820,8 @@ app.get('/api/events', (req, res) => {
   res.flushHeaders();
   res.write('data: connected\n\n');
   sseClients.add(res);
-  const ka = setInterval(() => { try { res.write(':ka\n\n'); } catch { clearInterval(ka); sseClients.delete(res); } }, 25000);
+  // Benannter Ping statt Kommentar: Clients (Fire-TV-Kiosk) erkennen daran tote Verbindungen.
+  const ka = setInterval(() => { try { res.write('event: ping\ndata: ' + Date.now() + '\n\n'); } catch { clearInterval(ka); sseClients.delete(res); } }, 20000);
   req.on('close', () => { clearInterval(ka); sseClients.delete(res); });
 });
 
@@ -3860,25 +4018,41 @@ app.delete('/api/duels/:id', requireAdmin, async (req, res) => {
 
 app.post('/api/duels/start', async (req, res) => {
   try {
-    const currentState = await getLiveState();
-    if (Number(currentState.game?.duelId || 0) > 0) {
-      const currentDuel = await dataStore.getDuel(currentState.game.duelId);
-      if (currentDuel && currentDuel.status === 'active') await dataStore.cancelDuel(currentDuel.id);
-    }
     const matchType = ['single', 'direct', 'group', 'tournament'].includes(String(req.body?.matchType)) ? String(req.body.matchType) : 'direct';
     const mode = String(req.body?.mode || '501');
     const checkoutRule = String(req.body?.checkoutRule || 'double');
     const bestOf = Number(req.body?.bestOf || 1);
-    const slots = [...new Set((Array.isArray(req.body?.playerSlots) ? req.body.playerSlots : []).map(Number).filter(Number.isInteger))];
+    const keepOrder = req.body?.keepOrder === true;
+    let slots = [...new Set((Array.isArray(req.body?.playerSlots) ? req.body.playerSlots : []).map(Number).filter(Number.isInteger))];
+    let configuredPlayers = null;
+    let slotAssignment = null;
+    if (Array.isArray(req.body?.participants) && req.body.participants.length > 0) {
+      try {
+        slotAssignment = assignParticipantSlots(await getPlayers(), req.body.participants, await dataStore.getProfiles());
+      } catch (err) {
+        if (err.code === 'PARTICIPANTS_INVALID') return res.status(400).json({ error: err.message });
+        throw err;
+      }
+      slots = slotAssignment.slots;
+      configuredPlayers = slotAssignment.players;
+    }
     if (!GAME_MODES[mode]) return res.status(400).json({ error: 'Unbekannter Spielmodus für die Begegnung.' });
     if (!CHECKOUT_RULES[checkoutRule]) return res.status(400).json({ error: `Unbekannte Finish-Regel: ${checkoutRule}` });
     if (!Number.isInteger(bestOf) || bestOf < 1 || bestOf > 15 || bestOf % 2 === 0) return res.status(400).json({ error: 'Best-of muss eine ungerade Zahl zwischen 1 und 15 sein.' });
     if ((matchType === 'single' && slots.length < 1) || (matchType === 'direct' && slots.length !== 2) || (matchType !== 'single' && slots.length < 2) || slots.length > (matchType === 'tournament' ? 16 : 8)) return res.status(400).json({ error: matchType === 'single' ? 'Bitte mindestens einen Spieler auswählen.' : 'Bitte 2 bis 16 Spieler auswählen; ein Direktduell benötigt genau 2.' });
     if (matchType === 'tournament' && ![2, 4, 8, 16].includes(slots.length)) return res.status(400).json({ error: 'Ein K.-o.-Turnier benötigt 2, 4, 8 oder 16 Spieler.' });
-    const configuredPlayers = await getPlayers();
+    if (!configuredPlayers) configuredPlayers = await getPlayers();
     const selectedPlayers = slots.map(slot => configuredPlayers.find(player => Number(player.slot) === slot)).filter(player => player && String(player.name || '').trim());
     if (selectedPlayers.length !== slots.length) return res.status(400).json({ error: 'Alle ausgewählten Slots müssen einen Spielernamen haben.' });
+    if (slotAssignment?.changed) await dataStore.savePlayers(slotAssignment.players);
+    const currentState = await getLiveState();
     invalidateLiveLifecycle();
+    await liveCompletionQueue;
+    await flushLiveDetailWrites();
+    if (Number(currentState.game?.duelId || 0) > 0) {
+      const currentDuel = await dataStore.getDuel(currentState.game.duelId);
+      if (currentDuel && currentDuel.status === 'active') await dataStore.cancelDuel(currentDuel.id);
+    }
     const tournamentName = String(req.body?.tournamentName || '').trim();
     const tournamentPlayers = selectedPlayers.map(player => ({ slot: player.slot, name: player.name, profileId: Number(player.profileId || 0) || null }));
     const tournament = matchType === 'tournament'
@@ -3886,12 +4060,15 @@ app.post('/api/duels/start', async (req, res) => {
       : null;
     const duel = tournament ? tournament.duel : await dataStore.createDuel({ mode, matchType, tournamentName, checkoutRule, players: tournamentPlayers });
     const activeSlots = tournament ? duel.players.map(player => Number(player.player_slot)) : slots;
-    const fresh = await defaultLiveState(mode, activeSlots);
+    const useFixedOrder = keepOrder && !tournament;
+    const fresh = await defaultLiveState(mode, activeSlots, { keepOrder: useFixedOrder });
     fresh.game.status = 'running';
+    fresh.game.startedAt = Date.now();
     fresh.game.duelId = duel.id;
     fresh.game.checkoutRule = checkoutRule;
-    fresh.game.selectedPlayerSlots = activeSlots;
+    fresh.game.selectedPlayerSlots = fresh.players.map(player => Number(player.slot));
     fresh.game.matchType = matchType;
+    fresh.game.playerOrder = useFixedOrder ? 'fixed' : '';
     fresh.game.bestOf = bestOf;
     fresh.game.legsToWin = Math.ceil(bestOf / 2);
     fresh.game.tournamentName = tournamentName;
@@ -4018,9 +4195,13 @@ app.post('/api/duels/:id/cancel', async (req, res) => {
     const state = await getLiveState();
     const duelId = Number(req.params.id);
     if (Number(state.game?.duelId) !== duelId) return res.status(409).json({ error: 'Diese Begegnung ist nicht aktiv.' });
+    const activeDuel = await dataStore.getDuel(duelId);
+    if (!activeDuel || activeDuel.status !== 'active') return res.status(409).json({ error: 'Diese Begegnung kann nicht mehr abgebrochen werden.' });
     invalidateLiveLifecycle();
+    await liveCompletionQueue;
+    await flushLiveDetailWrites();
     const duel = await dataStore.cancelDuel(duelId);
-    const fresh = await defaultLiveState(String(state.game.mode || DEFAULT_MODE), state.game.selectedPlayerSlots);
+    const fresh = await defaultLiveState(String(state.game.mode || DEFAULT_MODE), state.game.selectedPlayerSlots, { keepOrder: state.game.playerOrder === 'fixed' });
     savedLiveMode = String(state.game.mode || DEFAULT_MODE);
     await saveLiveState(fresh, { immediate: true });
     broadcastReload();
@@ -4036,12 +4217,17 @@ app.post('/api/live/reset', async (req, res) => {
     const current = await getLiveState();
     if (!carryLegs && Number(current.game?.duelId || 0) > 0) {
       const currentDuel = await dataStore.getDuel(current.game.duelId);
-      if (currentDuel && currentDuel.status === 'active') await dataStore.cancelDuel(currentDuel.id);
+      if (currentDuel && currentDuel.status === 'active') {
+        await liveCompletionQueue;
+        await flushLiveDetailWrites();
+        await dataStore.cancelDuel(currentDuel.id);
+      }
     }
     const fresh = resetLiveState(carryLegs, mode, current);
     if (carryLegs && Number(current.game?.duelId || 0) > 0) {
       fresh.game.duelId = Number(current.game.duelId);
       fresh.game.matchType = String(current.game.matchType || 'direct');
+      fresh.game.playerOrder = current.game.playerOrder === 'fixed' ? 'fixed' : '';
       fresh.game.bestOf = Math.max(1, Number(current.game.bestOf || 1));
       fresh.game.legsToWin = Math.max(1, Number(current.game.legsToWin || 1));
       fresh.game.checkoutRule = String(current.game.checkoutRule || savedCheckoutRule || DEFAULT_CHECKOUT_RULE);
@@ -4063,7 +4249,7 @@ app.post('/api/live/reset', async (req, res) => {
 app.post('/api/live/throw', async (req, res) => {
   const playerSlot = Number(req.body && req.body.playerSlot);
   const playerIndex = Number(req.body && req.body.playerIndex);
-  const points = Number(req.body && req.body.points);
+  let points = Number(req.body && req.body.points);
 
   let targetIndex = -1;
   if (Number.isInteger(playerSlot) && playerSlot > 0) {
@@ -4086,6 +4272,8 @@ app.post('/api/live/throw', async (req, res) => {
       targetIndex = state.players.findIndex(player => Number(player.slot) === playerSlot);
     }
     if (state.game.status === 'leg-finished') return res.status(400).json({ error: 'Spiel ist bereits beendet.' });
+    if (!isLiveGameRunning(state)) return res.status(409).json({ error: 'Es läuft kein Spiel. Bitte zuerst eine Begegnung starten.' });
+    if (state.game.mode === 'shanghai' && state.lastAction?.autoAdvancePending) return res.status(409).json({ error: 'Spielerwechsel läuft.' });
     if (targetIndex < 0 || targetIndex >= state.players.length) return res.status(400).json({ error: 'Spieler nicht gefunden.' });
 
     const player = state.players[targetIndex];
@@ -4094,8 +4282,16 @@ app.post('/api/live/throw', async (req, res) => {
     const isCricket = modeDef.type === 'cricket';
     const isElimination = modeDef.type === 'elimination';
     const checkoutRule = state.game.checkoutRule || DEFAULT_CHECKOUT_RULE;
-    const incomingSegment = typeof req.body?.segment === 'string' ? req.body.segment.toUpperCase() : pointsToSegment(points);
-    const checkoutAttempt = !isCricket && !isElimination && isCheckoutAttempt(player.remaining, checkoutRule);
+    if (mode === 'shanghai' && (targetIndex !== state.game.activePlayer || state.game.currentThrow >= 3)) {
+      return res.status(409).json({ error: 'Dieser Spieler ist nicht am Wurf.' });
+    }
+    const incomingSegment = mode === 'shanghai'
+      ? Shanghai.manualSegment(req.body, points)
+      : typeof req.body?.segment === 'string' ? req.body.segment.toUpperCase() : pointsToSegment(points);
+    if (mode === 'shanghai' && !incomingSegment) {
+      return res.status(400).json({ error: 'Bitte ein passendes Dartsegment angeben.' });
+    }
+    const checkoutAttempt = modeDef.type === 'x01' && isCheckoutAttempt(player.remaining, checkoutRule);
     if (checkoutAttempt) {
       player.checkoutAttempts = Number(player.checkoutAttempts || 0) + 1;
       getCheckoutRuleStats(player, checkoutRule).attempts += 1;
@@ -4105,14 +4301,33 @@ app.post('/api/live/throw', async (req, res) => {
     let bust = false;
     let eliminationAction = null;
     let cricketPointsAwarded = 0;
+    let cricketDetails = null;
     if (isCricket) {
-      const dartNumber = Number(req.body?.number || points);
-      const multiplier = Number(req.body?.multiplier || 1);
-      if ([15,16,17,18,19,20,25].includes(dartNumber)) {
-        cricketPointsAwarded = applyCricketHit(player, state.players, dartNumber, multiplier);
+      if (req.body?.number != null || req.body?.segment) {
+        const number = Number(req.body?.number);
+        const inferredMultiplier = number > 0 && Number.isInteger(points / number) ? points / number : undefined;
+        cricketDetails = cricketThrowDetails({
+          number: req.body?.number,
+          multiplier: req.body?.multiplier ?? (req.body?.number != null ? inferredMultiplier : undefined),
+          segment: req.body?.segment
+        });
+      } else {
+        for (const number of getCricketNumbersForMode(mode)) {
+          const hitCount = points / number;
+          if (Number.isInteger(hitCount) && hitCount >= 1 && hitCount <= (number === 25 ? 2 : 3)) {
+            cricketDetails = { number, hitCount };
+            break;
+          }
+        }
+      }
+      if (cricketDetails) {
+        cricketPointsAwarded = applyCricketHit(player, state.players, cricketDetails.number, cricketDetails.hitCount);
       }
     } else {
-      if (isElimination) {
+      if (mode === 'shanghai') {
+        points = Shanghai.score(player, incomingSegment);
+        player.totalScored += points;
+      } else if (isElimination) {
         const eliminationThrow = applyEliminationThrow(state, player, points);
         bust = eliminationThrow.bust;
         eliminationAction = eliminationThrow.eliminationAction;
@@ -4130,18 +4345,16 @@ app.post('/api/live/throw', async (req, res) => {
     player.currentRoundPoints.push(points);
 
     if (!Array.isArray(player.throws)) player.throws = [];
-    const throwSegment = incomingSegment;
+    const throwSegment = cricketDetails
+      ? (cricketDetails.number === 25 ? (cricketDetails.hitCount === 2 ? 'DBULL' : 'S25')
+        : `${cricketDetails.hitCount === 1 ? 'S' : cricketDetails.hitCount === 2 ? 'D' : 'T'}${cricketDetails.number}`)
+      : incomingSegment;
     const thrownAt = Date.now();
     const throwSource = typeof req.body?.source === 'string' && req.body.source.trim()
       ? req.body.source.trim()
       : 'manual';
-    const cricketNumber = isCricket ? Number(req.body?.number || pointsToCricketNumber(points)) : null;
-    const inferredMultiplier = incomingSegment && incomingSegment[0] === 'T' ? 3
-      : incomingSegment && incomingSegment[0] === 'D' ? 2
-        : incomingSegment === 'DBULL' ? 2 : 1;
-    const cricketMultiplier = isCricket ? Number(req.body?.multiplier || inferredMultiplier) : null;
     player.throws.push({ points, remaining: player.remaining, bust, elimination: Boolean(eliminationAction), ts: thrownAt, mode, segment: throwSegment, turnId: state.game.turnId || 1, source: throwSource,
-      ...(isCricket && [15, 16, 17, 18, 19, 20, 25].includes(cricketNumber) ? { number: cricketNumber, multiplier: cricketMultiplier, hitCount: cricketMultiplier } : {})
+      ...(cricketDetails ? { number: cricketDetails.number, multiplier: cricketDetails.hitCount, hitCount: cricketDetails.hitCount } : {})
     });
     player.average = calculateCurrentRoundAverage(player);
     state.game.currentThrow = (state.game.currentThrow || 0) + 1;
@@ -4154,7 +4367,7 @@ app.post('/api/live/throw', async (req, res) => {
     };
     if (eliminationAction) Object.assign(state.lastAction, eliminationAction);
 
-    if (!isCricket && !isElimination && player.remaining === 0) {
+    if (modeDef.type === 'x01' && player.remaining === 0) {
       player.lastCheckoutValue = getCheckoutValue(player, remainingBeforeThrow);
       player.checkoutSuccess = Number(player.checkoutSuccess || 0) + 1;
       const ruleStats = getCheckoutRuleStats(player, checkoutRule);
@@ -4171,16 +4384,7 @@ app.post('/api/live/throw', async (req, res) => {
       );
       queueCompletedLegStats(state, player, generation);
     } else if (isCricket && checkCricketWin(player, state.players)) {
-      player.legs += 1;
-      state.game.status = 'leg-finished';
-      state.lastAction.cricketWin = true;
-      state.lastAction.winner = player.name;
-      state.lastAction.winnerSlot = player.slot;
-      queueLiveDetailWrite(
-        () => addHighscore(player.name, player.cricketPoints || 0, { kind: 'cricket', legWin: true, gameMode: mode, duelId: state.game.duelId, playerSlot: player.slot }),
-        'Leg-Highscore'
-      );
-      queueCompletedLegStats(state, player, generation);
+      finishCricketLeg(state, player, 'manual', generation);
     } else if (isElimination && checkEliminationWin(state)) {
       const winner = getEliminationWinner(state);
       if (winner) {
@@ -4202,7 +4406,7 @@ app.post('/api/live/throw', async (req, res) => {
     if (bust && state.game.status !== 'leg-finished') {
       await advanceAfterBust(state, player, 'manual');
     } else if (state.game.status !== 'leg-finished' && state.game.currentThrow >= 3) {
-      await advanceAfterThreeThrows(state, player, 'manual');
+      await advanceAfterThreeThrows(state, player, 'manual', generation);
     }
 
     if (!isLiveLifecycleCurrent(generation)) return res.status(409).json({ error: 'Das Spiel wurde inzwischen neu gestartet.' });
@@ -4238,6 +4442,7 @@ app.post('/api/live/next-player', async (req, res) => {
     clearPendingArduinoThrow();
     const state = await getLiveState();
     if (state.game.status === 'leg-finished') return res.status(400).json({ error: 'Spiel ist bereits beendet.' });
+    if (!isLiveGameRunning(state)) return res.status(409).json({ error: 'Es läuft kein Spiel. Bitte zuerst eine Begegnung starten.' });
     const currentPlayer = state.players[state.game.activePlayer];
     if (currentPlayer && Array.isArray(currentPlayer.currentRoundPoints)) {
       while (currentPlayer.currentRoundPoints.length < 3) {
@@ -4255,6 +4460,11 @@ app.post('/api/live/next-player', async (req, res) => {
           turnId: state.game.turnId || 1
         });
       }
+    }
+    if (finishRoundIfNeeded(state, 'next-player')) {
+      const saved = await saveLiveState(state);
+      broadcastLiveState(saved);
+      return res.json(saved);
     }
     const nextIndex = (state.game.activePlayer + 1) % state.players.length;
     state.game.activePlayer = nextIndex;
@@ -4290,9 +4500,12 @@ async function commitLiveStateChange(state, persist) {
 app.post('/api/live/undo', async (req, res) => {
   try {
     const generation = liveLifecycleGeneration;
+    await liveCompletionQueue;
+    await flushLiveDetailWrites();
     const state = await getLiveState();
     if (!isLiveLifecycleCurrent(generation)) return res.status(409).json({ error: 'Das Spiel wurde inzwischen neu gestartet.' });
     if (state.game.status === 'leg-finished') return res.status(400).json({ error: 'Spiel ist bereits beendet.' });
+    if (!isLiveGameRunning(state)) return res.status(409).json({ error: 'Es läuft kein Spiel. Bitte zuerst eine Begegnung starten.' });
     const modeDef = GAME_MODES[state.game.mode || DEFAULT_MODE] || GAME_MODES[DEFAULT_MODE];
     const result = removeLatestThrow(state, {
       modeType: modeDef.type,
@@ -4301,6 +4514,7 @@ app.post('/api/live/undo', async (req, res) => {
       calculateAverage: calculateCurrentRoundAverage
     });
     if (result.error) return res.status(400).json({ error: result.error });
+    const duel = Number(state.game.duelId || 0) > 0 ? await dataStore.getDuel(state.game.duelId) : null;
 
     // Die Aufnahme ist wieder offen; ein laufender Spielerwechsel gehört nicht mehr dazu.
     cancelScheduledAutoAdvance();
@@ -4310,6 +4524,7 @@ app.post('/api/live/undo', async (req, res) => {
       playerSlot: result.player.slot,
       turnId: result.throwData.turnId,
       duelId: state.game.duelId,
+      legNumber: Number(duel?.total_legs || 0) + 1,
       thrownAt: result.throwData.ts,
       originalPoints: result.throwData.points,
       correctedPoints: 0,
@@ -4343,16 +4558,7 @@ function finishLegAfterCorrection(state, correction, modeDef, generation) {
   }
 
   if (modeDef.type === 'cricket') {
-    player.legs = Math.max(0, Number(player.legs || 0)) + 1;
-    state.game.status = 'leg-finished';
-    state.lastAction.cricketWin = true;
-    state.lastAction.winner = player.name;
-    state.lastAction.winnerSlot = player.slot;
-    queueLiveDetailWrite(
-      () => addHighscore(player.name, player.cricketPoints || 0, { kind: 'cricket', legWin: true, source: 'correction', gameMode: mode, duelId: state.game.duelId, playerSlot: player.slot }),
-      'Leg-Highscore'
-    );
-    queueCompletedLegStats(state, player, generation);
+    finishCricketLeg(state, player, 'correction', generation);
     return;
   }
 
@@ -4385,12 +4591,22 @@ app.post('/api/live/correct-last', async (req, res) => {
 
   try {
     const generation = liveLifecycleGeneration;
+    // Ein noch wartender Turn-Highscore muss gespeichert sein, damit die Korrektur ihn ersetzen kann.
+    await liveCompletionQueue;
+    await flushLiveDetailWrites();
     const state = await getLiveState();
     if (!isLiveLifecycleCurrent(generation)) return res.status(409).json({ error: 'Das Spiel wurde inzwischen neu gestartet.' });
     if (state.game.status === 'leg-finished') return res.status(400).json({ error: 'Spiel ist bereits beendet.' });
+    if (!isLiveGameRunning(state)) return res.status(409).json({ error: 'Es läuft kein Spiel. Bitte zuerst eine Begegnung starten.' });
 
     const mode = state.game.mode || DEFAULT_MODE;
     const modeDef = GAME_MODES[mode] || GAME_MODES[DEFAULT_MODE];
+    const duelId = Number(state.game.duelId || 0) > 0 ? Number(state.game.duelId) : null;
+    const duel = duelId ? await dataStore.getDuel(duelId) : null;
+    const legNumber = Number(duel?.total_legs || 0) + 1;
+    if (mode === 'shanghai') {
+      return res.status(400).json({ error: 'Für Shanghai bitte den letzten Wurf zurücknehmen und das richtige Segment werfen.' });
+    }
     const correction = correctLatestThrow(state, delta, {
       modeType: modeDef.type,
       checkoutRule: state.game.checkoutRule || DEFAULT_CHECKOUT_RULE,
@@ -4404,8 +4620,15 @@ app.post('/api/live/correct-last', async (req, res) => {
     if (correction.error) return res.status(400).json({ error: correction.error });
 
     if (correction.legFinished) finishLegAfterCorrection(state, correction, modeDef, generation);
+    else if (modeDef.type === 'cricket' && state.game.currentThrow === 3) {
+      finishRoundIfNeeded(state, 'correction', generation);
+    }
 
     const throwData = correction.throwData;
+    const correctedPlayer = correction.player;
+    // Nur Begegnungs-Highscores haben einen event_key mit Aufnahme und lassen sich daher gezielt ersetzen.
+    const turnHighscore = duelId && Number(throwData.turnId) > 0 ? getTurnScoreHighscore(correctedPlayer) : null;
+    if (turnHighscore) correctedPlayer.turnScoreRecorded = true;
     const correctedAt = Date.now();
     const correctionRecord = {
       playerSlot: correction.player.slot,
@@ -4441,20 +4664,32 @@ app.post('/api/live/correct-last', async (req, res) => {
           source: throwData.source,
           season: seasonFromTimestamp(throwData.ts)
         } : null
-      }
+      },
+      // Der alte Turn-Highscore (z. B. 180 statt 160) wird in derselben Transaktion entfernt.
+      highscoreSync: { duelId, legNumber, playerSlot: correctedPlayer.slot, turnId: throwData.turnId }
     };
     const hasAtomicSave = typeof dataStore.saveLiveStateWithCorrection === 'function';
     const saved = await commitLiveStateChange(state, () => hasAtomicSave
       ? dataStore.saveLiveStateWithCorrection(state, correctionRecord)
       : saveLiveState(state));
     if (!hasAtomicSave) queueLiveDetailWrite(() => dataStore.recordThrowCorrection(correctionRecord), 'Wurfkorrektur');
+    if (turnHighscore) {
+      const { turnScore, kind } = turnHighscore;
+      const playerName = correctedPlayer.name;
+      const playerSlot = correctedPlayer.slot;
+      const eventKey = buildDuelHighscoreEventKey(duelId, legNumber, playerSlot, kind, turnScore, throwData.turnId);
+      queueLiveDetailWrite(
+        () => addHighscore(playerName, turnScore, { kind, source: 'correction', gameMode: mode, duelId, playerSlot, turnId: throwData.turnId, eventKey }),
+        'Turn-Highscore'
+      );
+    }
     res.json(saved);
   } catch (err) { res.status(500).json({ error: 'Wurfkorrektur fehlgeschlagen: ' + err.message }); }
 });
 
 // ── Highscores ──
 app.get('/api/highscores', async (_req, res) => {
-  try { res.json(await getHighscores(_req.query.gameMode)); }
+  try { res.json(await getHighscores(_req.query.gameMode, { limit: _req.query.limit })); }
   catch (err) { res.status(500).json({ error: 'Highscores konnten nicht geladen werden: ' + err.message }); }
 });
 
@@ -4478,10 +4713,16 @@ app.delete('/api/highscores/selected', requireAdmin, async (req, res) => {
   const ids = [...new Set((Array.isArray(req.body?.ids) ? req.body.ids : []).map(Number).filter(id => Number.isInteger(id) && id > 0))];
   if (!ids.length) return res.status(400).json({ error: 'Keine Highscores ausgewählt.' });
   try {
+    const entries = [];
     for (const id of ids) {
       const existing = await dataStore.getHighscore(id);
-      if (existing && String(existing.kind || '') === 'manual') await dataStore.deleteHighscore(id);
+      if (!existing) return res.status(404).json({ error: `Highscore #${id} wurde nicht gefunden. Bitte die Liste aktualisieren.` });
+      if (Number(existing.duel_id || 0) > 0) {
+        return res.status(409).json({ error: `Highscore #${id} gehört zu Begegnung #${existing.duel_id}. Bitte die gesamte Begegnung in der Begegnungsverwaltung löschen.` });
+      }
+      entries.push(existing);
     }
+    for (const entry of entries) await dataStore.deleteHighscore(entry.id);
     res.json({ ok: true, highscores: await getHighscores() });
   } catch (err) { res.status(500).json({ error: 'Ausgewählte Highscores konnten nicht gelöscht werden: ' + err.message }); }
 });
@@ -4492,8 +4733,8 @@ app.delete('/api/highscores/:id', requireAdmin, async (req, res) => {
   try {
     const existing = await dataStore.getHighscore(id);
     if (!existing) return res.status(404).json({ error: 'Highscore nicht gefunden.' });
-    if (String(existing.kind || '') !== 'manual') {
-      return res.status(409).json({ error: existing.duel_id ? `Automatischer Highscore gehört zu Begegnung #${existing.duel_id}. Bitte dort die Quelldaten korrigieren oder löschen.` : 'Automatische Highscores können nur über ihre Spieldaten korrigiert werden.' });
+    if (Number(existing.duel_id || 0) > 0) {
+      return res.status(409).json({ error: `Highscore gehört zu Begegnung #${existing.duel_id}. Bitte dort die Quelldaten korrigieren oder löschen.` });
     }
     await dataStore.deleteHighscore(id);
     res.json({ ok: true, highscores: await getHighscores() });
@@ -4510,12 +4751,19 @@ app.put('/api/highscores/:id', requireAdmin, async (req, res) => {
   try {
     const existing = await dataStore.getHighscore(id);
     if (!existing) return res.status(404).json({ error: 'Highscore nicht gefunden.' });
-    if (String(existing.kind || '') !== 'manual') {
-      return res.status(409).json({ error: existing.duel_id ? `Automatischer Highscore gehört zu Begegnung #${existing.duel_id}. Bitte dort die Quelldaten korrigieren.` : 'Automatische Highscores können nur über ihre Spieldaten korrigiert werden.' });
+    if (Number(existing.duel_id || 0) > 0) {
+      return res.status(409).json({ error: `Highscore gehört zu Begegnung #${existing.duel_id}. Bitte dort die Quelldaten korrigieren.` });
     }
     const matchingPlayers = (await dataStore.getPlayers()).filter(item => String(item.name || '').trim().toLowerCase() === player.toLowerCase());
+    const matchingProfiles = (await dataStore.getProfiles()).filter(item => String(item.name || '').trim().toLowerCase() === player.toLowerCase());
     const playerSlot = matchingPlayers.length === 1 ? Number(matchingPlayers[0].slot) : null;
-    await dataStore.updateHighscore(id, player, score, playerSlot);
+    const profileId = matchingProfiles.length === 1 ? Number(matchingProfiles[0].id) : null;
+    const isManual = String(existing.kind || '') === 'manual';
+    const kind = isManual ? 'manual' : getTurnScoreHighscoreKind(score);
+    if (!kind) {
+      return res.status(400).json({ error: 'Automatische Highscores müssen mindestens 60 Punkte haben. Kleinere Fehlwerte bitte löschen.' });
+    }
+    await dataStore.updateHighscore(id, player, score, playerSlot, kind, profileId);
     res.json({ ok: true, highscores: await getHighscores() });
   } catch (err) { res.status(500).json({ error: 'Highscore konnte nicht bearbeitet werden: ' + err.message }); }
 });
@@ -4533,119 +4781,118 @@ app.get('/api/highscores/daily', async (_req, res) => {
     const todayStart = new Date();
     todayStart.setHours(0, 0, 0, 0);
     const fromTs = todayStart.getTime();
-    const all = await getHighscores('', { includeActive: true });
-    const today = all.filter(e => Number(e.ts) >= fromTs).sort((a, b) => Number(b.score || 0) - Number(a.score || 0) || Number(b.ts || 0) - Number(a.ts || 0));
-    const best = today.length > 0 ? today[0] : null;
-    const checkouts = today.filter(entry => entry.kind === 'checkout');
-    const bestCheckout = checkouts.length > 0 ? checkouts[0] : null;
-    res.json({ best, bestCheckout, count: today.length, list: today });
+    // Erst auf heute filtern, dann begrenzen – sonst fallen niedrige Checkouts aus dem Top-500-Fenster aller Tage.
+    const summaryOnly = _req.query.summary === '1';
+    const [all, candidates] = await Promise.all([
+      summaryOnly ? Promise.resolve(null) : getHighscores('', { includeActive: true, fromTs, limit: 5000 }),
+      dataStore.getDailyHighscoreCandidates(fromTs)
+    ]);
+    const profileIdsByName = new Map();
+    for (const entry of candidates) {
+      const name = entry.player.trim().toLowerCase();
+      if (!name || !entry.profileId) continue;
+      if (!profileIdsByName.has(name)) profileIdsByName.set(name, entry.profileId);
+      else if (profileIdsByName.get(name) !== entry.profileId) profileIdsByName.set(name, null);
+    }
+    function distinctPlayers(entries) {
+      const seen = new Set();
+      return entries.filter(entry => {
+        const identity = resolvePlayerIdentity({ profileId: entry.profileId, name: entry.player, slot: entry.playerSlot }, profileIdsByName);
+        if (seen.has(identity)) return false;
+        seen.add(identity);
+        return true;
+      });
+    }
+    const topScore = candidates.length ? candidates[0].score : null;
+    const bestPlayers = distinctPlayers(candidates.filter(entry => entry.score === topScore));
+    const checkouts = candidates.filter(entry => entry.kind === 'checkout');
+    const bestCheckoutPlayers = distinctPlayers(checkouts.filter(entry => entry.score === (checkouts[0] && checkouts[0].score)));
+    const result = { best: bestPlayers[0] || null, bestCheckout: bestCheckoutPlayers[0] || null, bestPlayers, bestCheckoutPlayers };
+    if (!summaryOnly) {
+      const today = all.filter(e => Number(e.ts) >= fromTs).sort((a, b) => Number(b.score || 0) - Number(a.score || 0) || Number(b.ts || 0) - Number(a.ts || 0));
+      result.count = today.length;
+      result.list = today;
+    }
+    res.json(result);
   } catch (err) { res.status(500).json({ error: 'Daily-Highscore fehlgeschlagen: ' + err.message }); }
 });
 
 app.get('/api/highscores/overview', async (_req, res) => {
   try {
     res.set('Cache-Control', 'no-store');
-    const players = await dataStore.getPlayers();
     const profiles = await dataStore.getProfiles();
     const profileIdsByName = new Map(profiles.map(profile => [String(profile.name || '').trim().toLowerCase(), Number(profile.id)]));
     const profilesById = new Map(profiles.map(profile => [Number(profile.id), profile]));
-    const entries = [];
-    for (const player of players) {
-      if (!player.name) continue;
-      const stats = await dataStore.getPlayerStats(player.slot) || {};
-      const darts = Number(stats.total_darts || 0);
-      const totalScored = Number(stats.total_scored || 0);
-      const checkoutAttempts = Number(stats.checkout_attempts || 0);
-      const checkoutSuccess = Number(stats.checkout_success || 0);
-      const checkoutByRule = {};
-      for (const rule of ['single', 'double', 'master']) {
-        const attempts = Number(stats[`checkout_${rule}_attempts`] || 0);
-        const success = Number(stats[`checkout_${rule}_success`] || 0);
-        checkoutByRule[rule] = {
-          attempts,
-          success,
-          rate: attempts > 0 ? Number((success / attempts * 100).toFixed(1)) : 0,
-          highest: Math.min(170, Number(stats[`checkout_${rule}_highest`] || 0))
-        };
-      }
-      entries.push({
-        profileId: resolvePlayerIdentity({ profileId: player.profileId ?? player.profile_id, name: player.name, slot: player.slot }, profileIdsByName),
-        player: player.name,
-        mode: 'gesamt',
-        category: 'all',
-        count180: Number(stats.count_180 || 0),
-        count171Plus: Number(stats.count_171plus || 0),
-        count140Plus: Number(stats.count_140plus || 0),
-        count100Plus: Number(stats.count_100plus || 0),
-        threeDartAverage: darts > 0 ? Number((totalScored / darts * 3).toFixed(1)) : 0,
-        firstNineAverage: Number(stats.avg_first9 || 0),
-        firstNineSamples: Number(stats.first_nine_samples || 0),
-        firstNineLegacy: Boolean(Number(stats.first_nine_legacy || 0)),
-        checkoutRate: checkoutAttempts > 0 ? Number((checkoutSuccess / checkoutAttempts * 100).toFixed(1)) : 0,
-        checkoutAttempts,
-        checkoutSuccess,
-        checkoutByRule,
-        highestCheckout: Number(stats.highest_checkout || 0),
-        matchesPlayed: Number(stats.games_played || 0),
-        matchesWon: Number(stats.games_won || 0),
-        gamesPlayed: Number(stats.games_played || 0),
-        gamesWon: Number(stats.games_won || 0),
-        legsPlayed: Number(stats.legs_played || 0),
-        legsWon: Number(stats.legs_won || 0),
-        legWinRate: percentage(stats.legs_won, stats.legs_played),
-        matchWinRate: percentage(stats.games_won, stats.games_played),
-        checkoutStatsVersion: Number(stats.checkout_stats_version || 1),
-        trackingSince: stats.checkout_tracking_since ? Number(stats.checkout_tracking_since) : null
-      });
-    }
-
-    // Legacy databases may have profiles but no backfilled players.profile_id.
-    // Resolve those slot entries by the profile name before building totals.
-    for (const entry of entries) {
-      const profileId = Number(entry.profileId || 0);
-      if (profileId > 0 && profilesById.has(profileId)) continue;
-      const profileIdByName = Number(profileIdsByName.get(String(entry.player || '').trim().toLowerCase()) || 0);
-      if (profileIdByName > 0) entry.profileId = profileIdByName;
+    const uniqueProfileIdsByName = new Map();
+    for (const profile of profiles) {
+      const name = String(profile.name || '').trim().toLowerCase();
+      if (!name) continue;
+      if (!uniqueProfileIdsByName.has(name)) uniqueProfileIdsByName.set(name, Number(profile.id));
+      else uniqueProfileIdsByName.set(name, null);
     }
 
     const grouped = new Map();
-    const duels = await dataStore.listFinishedDuelsForStats();
+    const [duels, historicalScores, unassignedScores, tournamentWinners] = await Promise.all([
+      dataStore.listFinishedDuelsForStats(),
+      dataStore.getLegacyScoreThresholdCounts(),
+      dataStore.getUnassignedScoreThresholdCounts(),
+      dataStore.getFinishedTournamentWinners()
+    ]);
+    const historicalScoresByPlayer = new Map(historicalScores.map(row => [Number(row.duel_id) + ':' + Number(row.player_slot), row]));
+    const getGroup = (category, mode, profileId, player) => {
+      const key = category + ':' + mode + ':' + profileId;
+      if (!grouped.has(key)) grouped.set(key, {
+        profileId,
+        player,
+        mode,
+        category,
+        count180: 0,
+        count171Plus: 0,
+        count160Plus: 0,
+        count140Plus: 0,
+        count120Plus: 0,
+        count100Plus: 0,
+        darts: 0,
+        totalScored: 0,
+        firstNineTotal: 0,
+        firstNineCount: 0,
+        checkoutAttempts: 0,
+        checkoutSuccess: 0,
+        highestCheckout: 0,
+        checkoutByRule: {
+          single: { attempts: 0, success: 0, highest: 0 },
+          double: { attempts: 0, success: 0, highest: 0 },
+          master: { attempts: 0, success: 0, highest: 0 }
+        },
+        gamesPlayed: 0,
+        gamesWon: 0,
+        duelWins: 0,
+        groupWins: 0,
+        tournamentWins: 0,
+        legsPlayed: 0,
+        legsWon: 0
+      });
+      return grouped.get(key);
+    };
     for (const duel of duels) {
       const category = ['single', 'duel', 'group', 'tournament'].includes(String(duel.category || '')) ? duel.category : 'duel';
       const mode = String(duel.mode || '501');
       for (const player of duel.players || []) {
         const slot = Number(player.player_slot);
-        const profileId = resolvePlayerIdentity({ profileId: player.profile_id, name: player.player_name, slot }, profileIdsByName);
-        const key = category + ':' + mode + ':' + profileId;
-        if (!grouped.has(key)) grouped.set(key, {
-          profileId,
-          player: player.player_name,
-          mode,
-          category,
-          count180: 0,
-          count171Plus: 0,
-          count140Plus: 0,
-          count100Plus: 0,
-          darts: 0,
-          totalScored: 0,
-          firstNineTotal: 0,
-          firstNineCount: 0,
-          checkoutAttempts: 0,
-          checkoutSuccess: 0,
-          highestCheckout: 0,
-          checkoutByRule: {
-            single: { attempts: 0, success: 0, highest: 0 },
-            double: { attempts: 0, success: 0, highest: 0 },
-            master: { attempts: 0, success: 0, highest: 0 }
-          },
-          gamesPlayed: 0,
-          gamesWon: 0,
-          legsPlayed: 0,
-          legsWon: 0
-        });
-        const entry = grouped.get(key);
+        const storedProfileId = Number(player.profile_id || 0);
+        const profileId = resolvePlayerIdentity({ profileId: profilesById.has(storedProfileId) ? storedProfileId : null, name: player.player_name, slot }, profileIdsByName);
+        const entry = getGroup(category, mode, profileId, player.player_name);
         entry.gamesPlayed += 1;
-        if (Number(duel.winner_slot) === slot) entry.gamesWon += 1;
+        if (wonCompletedMatch(duel, slot)) {
+          entry.gamesWon += 1;
+          if (category === 'duel') entry.duelWins += 1;
+          if (category === 'group') entry.groupWins += 1;
+        }
+        const historical = historicalScoresByPlayer.get(Number(duel.id) + ':' + slot);
+        if (historical) {
+          entry.count120Plus += Number(historical.count_120plus || 0);
+          entry.count160Plus += Number(historical.count_160plus || 0);
+        }
         for (const leg of duel.legs || []) {
           const legPlayer = (leg.players || []).find(item => Number(item.player_slot) === slot);
           if (!legPlayer) continue;
@@ -4655,7 +4902,9 @@ app.get('/api/highscores/overview', async (_req, res) => {
           entry.totalScored += Number(legPlayer.scored || 0);
           entry.count180 += Number(legPlayer.count_180 || 0);
           entry.count171Plus += Number(legPlayer.count_171plus || 0);
+          entry.count160Plus += Number(legPlayer.count_160plus || 0);
           entry.count140Plus += Number(legPlayer.count_140plus || 0);
+          entry.count120Plus += Number(legPlayer.count_120plus || 0);
           entry.count100Plus += Number(legPlayer.count_100plus || 0);
           entry.checkoutAttempts += Number(legPlayer.checkout_attempts || 0);
           entry.checkoutSuccess += Number(legPlayer.checkout_success || 0);
@@ -4674,6 +4923,27 @@ app.get('/api/highscores/overview', async (_req, res) => {
           }
         }
       }
+    }
+    for (const score of unassignedScores) {
+      const name = String(score.player || '').trim();
+      const storedProfileId = Number(score.profile_id || 0);
+      const profileId = resolvePlayerIdentity({ profileId: profilesById.has(storedProfileId) ? storedProfileId : null, name }, uniqueProfileIdsByName);
+      const entry = getGroup('unassigned', String(score.game_mode || 'unbekannt'), profileId, name);
+      for (const [field, column] of [
+        ['count100Plus', 'count_100plus'], ['count120Plus', 'count_120plus'],
+        ['count140Plus', 'count_140plus'], ['count160Plus', 'count_160plus'],
+        ['count171Plus', 'count_171plus'], ['count180', 'count_180']
+      ]) entry[field] += Number(score[column] || 0);
+    }
+    for (const winner of tournamentWinners) {
+      const name = String(winner.player_name || '').trim();
+      if (!name) {
+        console.warn('[Highscore-Übersicht] Turniersieger ohne gespeicherten Spielernamen:', winner.id);
+        continue;
+      }
+      const storedProfileId = Number(winner.profile_id || 0);
+      const profileId = resolvePlayerIdentity({ profileId: profilesById.has(storedProfileId) ? storedProfileId : null, name, slot: winner.winner_slot }, profileIdsByName);
+      getGroup('tournament', String(winner.mode || '501'), profileId, name).tournamentWins += 1;
     }
     const groupedEntries = Array.from(grouped.values()).map(entry => addDerivedMetrics({
       ...entry,
@@ -4697,17 +4967,19 @@ app.get('/api/highscores/overview', async (_req, res) => {
       trackingSince: null
     }));
     const categoryGroups = new Map();
-    for (const entry of groupedEntries) {
-      const key = entry.category + ':' + entry.profileId;
-      if (!categoryGroups.has(key)) {
-        categoryGroups.set(key, {
+    const modeGroups = new Map();
+    const addToGroup = (groups, key, mode, category, entry) => {
+      if (!groups.has(key)) {
+        groups.set(key, {
           profileId: entry.profileId,
           player: entry.player,
-          mode: 'gesamt',
-          category: entry.category,
+          mode,
+          category,
           count180: 0,
           count171Plus: 0,
+          count160Plus: 0,
           count140Plus: 0,
+          count120Plus: 0,
           count100Plus: 0,
           darts: 0,
           totalScored: 0,
@@ -4723,14 +4995,19 @@ app.get('/api/highscores/overview', async (_req, res) => {
           },
           gamesPlayed: 0,
           gamesWon: 0,
+          duelWins: 0,
+          groupWins: 0,
+          tournamentWins: 0,
           legsPlayed: 0,
           legsWon: 0
         });
       }
-      const total = categoryGroups.get(key);
+      const total = groups.get(key);
       total.count180 += entry.count180;
       total.count171Plus += entry.count171Plus;
+      total.count160Plus += entry.count160Plus;
       total.count140Plus += entry.count140Plus;
+      total.count120Plus += entry.count120Plus;
       total.count100Plus += entry.count100Plus;
       total.darts += entry.darts;
       total.totalScored += entry.totalScored;
@@ -4741,6 +5018,9 @@ app.get('/api/highscores/overview', async (_req, res) => {
       total.highestCheckout = Math.max(total.highestCheckout, entry.highestCheckout);
       total.gamesPlayed += entry.gamesPlayed;
       total.gamesWon += entry.gamesWon;
+      total.duelWins += entry.duelWins;
+      total.groupWins += entry.groupWins;
+      total.tournamentWins += entry.tournamentWins;
       total.legsPlayed += entry.legsPlayed;
       total.legsWon += entry.legsWon;
       for (const rule of ['single', 'double', 'master']) {
@@ -4748,8 +5028,12 @@ app.get('/api/highscores/overview', async (_req, res) => {
         total.checkoutByRule[rule].success += entry.checkoutByRule[rule].success;
         total.checkoutByRule[rule].highest = Math.max(total.checkoutByRule[rule].highest, entry.checkoutByRule[rule].highest);
       }
+    };
+    for (const entry of groupedEntries) {
+      addToGroup(categoryGroups, entry.category + ':' + entry.profileId, 'gesamt', entry.category, entry);
+      addToGroup(modeGroups, entry.mode + ':' + entry.profileId, entry.mode, 'all', entry);
     }
-    const categoryEntries = Array.from(categoryGroups.values()).map(entry => addDerivedMetrics({
+    const aggregateEntry = entry => addDerivedMetrics({
       ...entry,
       firstNineSamples: entry.firstNineCount,
       matchesPlayed: entry.gamesPlayed,
@@ -4768,26 +5052,17 @@ app.get('/api/highscores/overview', async (_req, res) => {
       checkoutRateMaster: entry.checkoutByRule.master.attempts > 0 ? Number((entry.checkoutByRule.master.success / entry.checkoutByRule.master.attempts * 100).toFixed(1)) : null,
       gamesWon: entry.gamesWon,
       trackingSince: null
-    }));
-    for (const entry of entries) {
-      const categoriesForPlayer = categoryEntries.filter(categoryEntry => categoryEntry.profileId === entry.profileId);
-      entry.soloMatchesPlayed = categoriesForPlayer.reduce((sum, item) => sum + Number(item.soloMatchesPlayed || 0), 0);
-      entry.duelsPlayed = categoriesForPlayer.reduce((sum, item) => sum + Number(item.duelsPlayed || 0), 0);
-      entry.groupMatchesPlayed = categoriesForPlayer.reduce((sum, item) => sum + Number(item.groupMatchesPlayed || 0), 0);
-      entry.tournamentMatchesPlayed = categoriesForPlayer.reduce((sum, item) => sum + Number(item.tournamentMatchesPlayed || 0), 0);
-    }
-    const overviewEntries = entries.concat(groupedEntries, categoryEntries);
-    const ranked = (field, predicate = value => value > 0) => overviewEntries
-      .filter(entry => predicate(entry[field], entry))
-      .sort((a, b) => b[field] - a[field]);
-    const modes = ['gesamt', ...new Set(groupedEntries.map(entry => entry.mode))];
-    const categories = ['all', ...new Set(groupedEntries.map(entry => entry.category))];
-    const profileStatsById = new Map(profiles.map(profile => [Number(profile.id), {
-      profileId: Number(profile.id),
-      player: profile.name,
+    });
+    const categoryEntries = Array.from(categoryGroups.values()).map(aggregateEntry);
+    const modeEntries = Array.from(modeGroups.values()).map(aggregateEntry);
+    // Gesamtwerte je Profil kommen ausschliesslich aus den gespeicherten Begegnungen (duel_players.profile_id).
+    // player_stats haengt an der Slot-Nummer und wuerde bei Slot-Wechseln Werte dem falschen Profil zuordnen.
+    const emptyTotal = (profileId, player) => ({
+      profileId,
+      player,
       mode: 'gesamt',
       category: 'all',
-      count180: 0, count171Plus: 0, count140Plus: 0, count100Plus: 0,
+      count180: 0, count171Plus: 0, count160Plus: 0, count140Plus: 0, count120Plus: 0, count100Plus: 0,
       darts: 0, totalScored: 0, firstNineTotal: 0, firstNineCount: 0,
       checkoutAttempts: 0, checkoutSuccess: 0, highestCheckout: 0,
       checkoutByRule: {
@@ -4795,48 +5070,13 @@ app.get('/api/highscores/overview', async (_req, res) => {
         double: { attempts: 0, success: 0, highest: 0 },
         master: { attempts: 0, success: 0, highest: 0 }
       },
-      gamesPlayed: 0, gamesWon: 0, legsPlayed: 0, legsWon: 0
-    }]));
-    for (const entry of entries) {
-      const profileId = Number(entry.profileId || 0);
-      if (profileId <= 0 || profileStatsById.has(profileId)) continue;
-      profileStatsById.set(profileId, {
-        profileId,
-        player: entry.player,
-        mode: 'gesamt',
-        category: 'all',
-        count180: 0, count171Plus: 0, count140Plus: 0, count100Plus: 0,
-        darts: 0, totalScored: 0, firstNineTotal: 0, firstNineCount: 0,
-        checkoutAttempts: 0, checkoutSuccess: 0, highestCheckout: 0,
-        checkoutByRule: {
-          single: { attempts: 0, success: 0, highest: 0 },
-          double: { attempts: 0, success: 0, highest: 0 },
-          master: { attempts: 0, success: 0, highest: 0 }
-        },
-        gamesPlayed: 0, gamesWon: 0, legsPlayed: 0, legsWon: 0
-      });
-    }
-    const profileStatsFromSlots = new Set();
-    for (const entry of entries) {
-      const total = profileStatsById.get(Number(entry.profileId));
-      if (!total) continue;
-      const hasStats = Number(entry.gamesPlayed || 0) > 0 || Number(entry.legsPlayed || 0) > 0 || Number(entry.darts || 0) > 0;
-      if (!hasStats) continue;
-      profileStatsFromSlots.add(Number(entry.profileId));
-      for (const field of ['count180', 'count171Plus', 'count140Plus', 'count100Plus', 'darts', 'totalScored', 'firstNineSamples', 'checkoutAttempts', 'checkoutSuccess', 'gamesPlayed', 'gamesWon', 'legsPlayed', 'legsWon']) total[field] += Number(entry[field] || 0);
-      total.firstNineTotal += Number(entry.firstNineAverage || 0) * Number(entry.firstNineSamples || 0);
-      total.highestCheckout = Math.max(total.highestCheckout, Number(entry.highestCheckout || 0));
-      for (const rule of ['single', 'double', 'master']) {
-        total.checkoutByRule[rule].attempts += Number(entry.checkoutByRule?.[rule]?.attempts || 0);
-        total.checkoutByRule[rule].success += Number(entry.checkoutByRule?.[rule]?.success || 0);
-        total.checkoutByRule[rule].highest = Math.max(total.checkoutByRule[rule].highest, Number(entry.checkoutByRule?.[rule]?.highest || 0));
-      }
-    }
+      gamesPlayed: 0, gamesWon: 0, duelWins: 0, groupWins: 0, tournamentWins: 0, legsPlayed: 0, legsWon: 0
+    });
+    const totalsById = new Map(profiles.map(profile => [Number(profile.id), emptyTotal(Number(profile.id), profile.name)]));
     for (const entry of groupedEntries) {
-      const total = profileStatsById.get(Number(entry.profileId));
-      if (!total) continue;
-      if (profileStatsFromSlots.has(Number(entry.profileId))) continue;
-      for (const field of ['count180', 'count171Plus', 'count140Plus', 'count100Plus', 'darts', 'totalScored', 'firstNineCount', 'checkoutAttempts', 'checkoutSuccess', 'gamesPlayed', 'gamesWon', 'legsPlayed', 'legsWon']) total[field] += Number(entry[field] || 0);
+      if (!totalsById.has(entry.profileId)) totalsById.set(entry.profileId, emptyTotal(entry.profileId, entry.player));
+      const total = totalsById.get(entry.profileId);
+      for (const field of ['count180', 'count171Plus', 'count160Plus', 'count140Plus', 'count120Plus', 'count100Plus', 'darts', 'totalScored', 'firstNineCount', 'checkoutAttempts', 'checkoutSuccess', 'gamesPlayed', 'gamesWon', 'duelWins', 'groupWins', 'tournamentWins', 'legsPlayed', 'legsWon']) total[field] += Number(entry[field] || 0);
       total.firstNineTotal += Number(entry.firstNineAverage || 0) * Number(entry.firstNineCount || 0);
       total.highestCheckout = Math.max(total.highestCheckout, Number(entry.highestCheckout || 0));
       for (const rule of ['single', 'double', 'master']) {
@@ -4845,17 +5085,33 @@ app.get('/api/highscores/overview', async (_req, res) => {
         total.checkoutByRule[rule].highest = Math.max(total.checkoutByRule[rule].highest, Number(entry.checkoutByRule?.[rule]?.highest || 0));
       }
     }
-    const profileStats = Array.from(profileStatsById.values()).map(entry => addDerivedMetrics({
-      ...entry,
-      firstNineSamples: entry.firstNineCount,
-      matchesPlayed: entry.gamesPlayed,
-      matchesWon: entry.gamesWon,
-      checkoutRate: entry.checkoutAttempts > 0 ? Number((entry.checkoutSuccess / entry.checkoutAttempts * 100).toFixed(1)) : 0,
-      checkoutByRule: Object.fromEntries(['single', 'double', 'master'].map(rule => {
-        const value = entry.checkoutByRule[rule];
-        return [rule, { ...value, rate: value.attempts > 0 ? Number((value.success / value.attempts * 100).toFixed(1)) : 0, highest: Math.min(170, value.highest) }];
-      }))
-    }));
+    const totalEntries = Array.from(totalsById.values()).map(entry => {
+      const categoriesForPlayer = categoryEntries.filter(categoryEntry => categoryEntry.profileId === entry.profileId);
+      const sumCategory = field => categoriesForPlayer.reduce((sum, item) => sum + Number(item[field] || 0), 0);
+      return addDerivedMetrics({
+        ...entry,
+        firstNineSamples: entry.firstNineCount,
+        matchesPlayed: entry.gamesPlayed,
+        matchesWon: entry.gamesWon,
+        checkoutRate: entry.checkoutAttempts > 0 ? Number((entry.checkoutSuccess / entry.checkoutAttempts * 100).toFixed(1)) : 0,
+        checkoutByRule: Object.fromEntries(['single', 'double', 'master'].map(rule => {
+          const value = entry.checkoutByRule[rule];
+          return [rule, { ...value, rate: value.attempts > 0 ? Number((value.success / value.attempts * 100).toFixed(1)) : 0, highest: Math.min(170, value.highest) }];
+        })),
+        soloMatchesPlayed: sumCategory('soloMatchesPlayed'),
+        duelsPlayed: sumCategory('duelsPlayed'),
+        groupMatchesPlayed: sumCategory('groupMatchesPlayed'),
+        tournamentMatchesPlayed: sumCategory('tournamentMatchesPlayed'),
+        trackingSince: null
+      });
+    });
+    const profileStats = totalEntries.filter(entry => profilesById.has(Number(entry.profileId)));
+    const overviewEntries = totalEntries.filter(entry => entry.gamesPlayed > 0 || entry.tournamentWins > 0 || entry.count100Plus > 0).concat(groupedEntries, categoryEntries, modeEntries);
+    const ranked = (field, predicate = value => value > 0) => overviewEntries
+      .filter(entry => predicate(entry[field], entry))
+      .sort((a, b) => b[field] - a[field]);
+    const modes = ['gesamt', ...new Set(groupedEntries.map(entry => entry.mode))];
+    const categories = ['all', ...new Set(groupedEntries.map(entry => entry.category))];
     const eliminationLeaderboard = await dataStore.getEliminationLeaderboard();
     const eliminationMade = eliminationLeaderboard.made.map(entry => ({
       ...entry,
@@ -4881,8 +5137,13 @@ app.get('/api/highscores/overview', async (_req, res) => {
     res.json({ trackingMode: 'gesamt', modes, categories, players: profiles.map(profile => ({ profileId: Number(profile.id), player: profile.name })), profileStats, metrics: {
       count180: ranked('count180'),
       count171Plus: ranked('count171Plus'),
+      count160Plus: ranked('count160Plus'),
       count140Plus: ranked('count140Plus'),
+      count120Plus: ranked('count120Plus'),
       count100Plus: ranked('count100Plus'),
+      duelWins: ranked('duelWins'),
+      groupWins: ranked('groupWins'),
+      tournamentWins: ranked('tournamentWins'),
       checkoutRate: ranked('checkoutRate', (_value, entry) => entry.checkoutAttempts > 0),
       checkoutRateSingle: overviewEntries.filter(entry => entry.checkoutByRule && entry.checkoutByRule.single.attempts > 0).map(entry => ({ ...entry, checkoutRateSingle: entry.checkoutByRule.single.rate })).sort((a, b) => b.checkoutRateSingle - a.checkoutRateSingle),
       checkoutRateDouble: overviewEntries.filter(entry => entry.checkoutByRule && entry.checkoutByRule.double.attempts > 0).map(entry => ({ ...entry, checkoutRateDouble: entry.checkoutByRule.double.rate })).sort((a, b) => b.checkoutRateDouble - a.checkoutRateDouble),
@@ -4905,6 +5166,151 @@ app.get('/api/highscores/overview', async (_req, res) => {
     }});
   } catch (err) {
     res.status(500).json({ error: 'Highscore-Übersicht konnte nicht geladen werden: ' + err.message });
+  }
+});
+
+// ── Profile Statistics ──
+// Profilstatistiken werden aus den abgeschlossenen Begegnungen (duel_players.profile_id) berechnet.
+// So bleiben sie korrekt, auch wenn ein Slot spaeter von einem anderen Profil belegt wird.
+async function buildProfileStats(profileId, season) {
+  const profiles = await dataStore.getProfiles();
+  const profile = profiles.find(item => Number(item.id) === profileId);
+  if (!profile) return null;
+  const profileIdsByName = new Map(profiles.map(item => [String(item.name || '').trim().toLowerCase(), Number(item.id)]));
+  const profilesById = new Map(profiles.map(item => [Number(item.id), item]));
+  const stats = {
+    profile_id: profileId, player_name: profile.name, season,
+    games_played: 0, games_won: 0, legs_played: 0, legs_won: 0,
+    total_darts: 0, total_scored: 0, highest_leg_avg: 0, avg_first9: 0, first_nine_samples: 0,
+    max_score: 0, count_180: 0, count_171plus: 0, count_140plus: 0, count_100plus: 0,
+    checkout_attempts: 0, checkout_success: 0, highest_checkout: 0,
+    checkout_100plus: 0, checkout_120plus: 0, checkout_160plus: 0,
+    checkout_single_attempts: 0, checkout_single_success: 0, checkout_single_highest: 0,
+    checkout_double_attempts: 0, checkout_double_success: 0, checkout_double_highest: 0,
+    checkout_master_attempts: 0, checkout_master_success: 0, checkout_master_highest: 0,
+    cricket_legs: 0, cricket_won: 0,
+    eliminations_made: 0, eliminations_taken: 0
+  };
+  const history = [];
+  let firstNineTotal = 0;
+  for (const duel of await dataStore.listFinishedDuelsForStats()) {
+    if (!duel || seasonFromTimestamp(duel.started_at) !== season) continue;
+    const checkoutRule = Number(duel.checkout_stats_version || 1) >= 2 && ['single', 'double', 'master'].includes(String(duel.checkout_rule || '').toLowerCase())
+      ? String(duel.checkout_rule).toLowerCase()
+      : null;
+    for (const player of duel.players || []) {
+      const slot = Number(player.player_slot);
+      const storedProfileId = Number(player.profile_id || 0);
+      const identity = resolvePlayerIdentity({ profileId: profilesById.has(storedProfileId) ? storedProfileId : null, name: player.player_name, slot }, profileIdsByName);
+      if (identity !== profileId) continue;
+      stats.games_played += 1;
+      if (wonCompletedMatch(duel, slot)) stats.games_won += 1;
+      for (const leg of duel.legs || []) {
+        const legPlayer = (leg.players || []).find(item => Number(item.player_slot) === slot);
+        if (!legPlayer) continue;
+        const legMode = String(leg.mode || duel.mode || '');
+        const isCricket = (GAME_MODES[legMode] || {}).type === 'cricket';
+        const won = Number(legPlayer.won || 0) > 0;
+        const legAverage = Number(legPlayer.average || 0);
+        const checkoutSuccess = Number(legPlayer.checkout_success || 0);
+        const checkout = won && checkoutSuccess > 0 ? Math.min(170, Number(legPlayer.checkout_highest || 0)) : 0;
+        stats.legs_played += 1;
+        if (won) stats.legs_won += 1;
+        stats.total_darts += Number(legPlayer.darts || 0);
+        stats.total_scored += Number(legPlayer.scored || 0);
+        stats.highest_leg_avg = Math.max(stats.highest_leg_avg, legAverage);
+        stats.max_score = Math.max(stats.max_score, Number(legPlayer.best_turn || 0));
+        stats.count_180 += Number(legPlayer.count_180 || 0);
+        stats.count_171plus += Number(legPlayer.count_171plus || 0);
+        stats.count_140plus += Number(legPlayer.count_140plus || 0);
+        stats.count_100plus += Number(legPlayer.count_100plus || 0);
+        if (Number(legPlayer.first_nine_avg || 0) > 0) {
+          firstNineTotal += Number(legPlayer.first_nine_avg);
+          stats.first_nine_samples += 1;
+        }
+        if (isCricket) {
+          stats.cricket_legs += 1;
+          if (won) stats.cricket_won += 1;
+        } else {
+          stats.checkout_attempts += Number(legPlayer.checkout_attempts || 0);
+          stats.checkout_success += checkoutSuccess;
+          stats.highest_checkout = Math.max(stats.highest_checkout, checkout);
+          if (checkout >= 100) stats.checkout_100plus += 1;
+          if (checkout >= 120) stats.checkout_120plus += 1;
+          if (checkout >= 160) stats.checkout_160plus += 1;
+          if (checkoutRule) {
+            stats[`checkout_${checkoutRule}_attempts`] += Number(legPlayer.checkout_attempts || 0);
+            stats[`checkout_${checkoutRule}_success`] += checkoutSuccess;
+            stats[`checkout_${checkoutRule}_highest`] = Math.max(stats[`checkout_${checkoutRule}_highest`], checkout);
+          }
+        }
+        history.push({
+          duel_id: Number(duel.id),
+          player_id: slot,
+          profile_id: profileId,
+          season,
+          mode: legMode,
+          leg_avg: legAverage,
+          checkout,
+          won: won ? 1 : 0,
+          darts_thrown: Number(legPlayer.darts || 0),
+          ts: Number(leg.ended_at || leg.started_at || duel.ended_at || duel.started_at || 0)
+        });
+      }
+    }
+  }
+  stats.avg_first9 = stats.first_nine_samples > 0 ? Number((firstNineTotal / stats.first_nine_samples).toFixed(2)) : 0;
+  const nameKey = String(profile.name || '').trim().toLowerCase();
+  const eliminationLeaderboard = await dataStore.getEliminationLeaderboard();
+  stats.eliminations_made = Number(eliminationLeaderboard.made.find(entry => String(entry.player || '').trim().toLowerCase() === nameKey)?.made || 0);
+  stats.eliminations_taken = Number(eliminationLeaderboard.taken.find(entry => String(entry.player || '').trim().toLowerCase() === nameKey)?.taken || 0);
+  history.sort((a, b) => b.ts - a.ts);
+  return { stats, history };
+}
+
+function parseProfileStatsRequest(req, res) {
+  const profileId = Number(req.params.id);
+  const season = String(req.query.season || DEFAULT_STATS_SEASON).trim();
+  if (!Number.isInteger(profileId) || profileId < 1) { res.status(400).json({ error: 'Invalid profile ID' }); return null; }
+  if (!/^\d{4}$/.test(season)) { res.status(400).json({ error: 'Invalid season' }); return null; }
+  return { profileId, season };
+}
+
+app.get('/api/profiles/:id/stats', async (req, res) => {
+  const params = parseProfileStatsRequest(req, res);
+  if (!params) return;
+  try {
+    res.set('Cache-Control', 'no-store');
+    const result = await buildProfileStats(params.profileId, params.season);
+    if (!result) return res.status(404).json({ error: 'Profil nicht gefunden' });
+    res.json(result.stats);
+  } catch (err) {
+    res.status(500).json({ error: 'Profilstatistik konnte nicht geladen werden: ' + err.message });
+  }
+});
+
+app.get('/api/profiles/:id/history', async (req, res) => {
+  const params = parseProfileStatsRequest(req, res);
+  if (!params) return;
+  try {
+    res.set('Cache-Control', 'no-store');
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit || 50) || 50));
+    const result = await buildProfileStats(params.profileId, params.season);
+    if (!result) return res.status(404).json({ error: 'Profil nicht gefunden' });
+    res.json(result.history.slice(0, limit));
+  } catch (err) {
+    res.status(500).json({ error: 'Profilverlauf konnte nicht geladen werden: ' + err.message });
+  }
+});
+
+app.get('/api/profiles/:id/segment-analysis', async (req, res) => {
+  const params = parseProfileStatsRequest(req, res);
+  if (!params) return;
+  try {
+    const mode = String(req.query.mode || '').trim();
+    res.json(await dataStore.getSegmentAnalysis(null, mode, null, params.season, null, params.profileId));
+  } catch (err) {
+    res.status(500).json({ error: 'Segmentanalyse konnte nicht geladen werden: ' + err.message });
   }
 });
 
@@ -5207,6 +5613,12 @@ function createFireTvServer() {
 
   fireTvApp.use('/icons', express.static(path.join(__dirname, 'public', 'icons')));
   fireTvApp.use('/sounds', express.static(path.join(__dirname, 'public', 'sounds')));
+  fireTvApp.get('/shanghai.js', (_req, res) => {
+    res.sendFile(path.join(__dirname, 'public', 'shanghai.js'));
+  });
+  fireTvApp.get('/daily-highscore-display.js', (_req, res) => {
+    res.sendFile(path.join(__dirname, 'public', 'daily-highscore-display.js'));
+  });
 
   fireTvApp.use('/api', proxyToBrowser);
 
@@ -5251,6 +5663,9 @@ module.exports = {
   isValidCheckout,
   isValidEventEffectSound,
   scanSoundDirectory,
+  applyArduinoThrowFromChannel,
+  applyArduinoThrowFromMatrix,
+  applyArduinoMiss,
   normalizeLiveStateSnapshot,
   getLiveDisplayState,
   validatePlayerStatUpdates
